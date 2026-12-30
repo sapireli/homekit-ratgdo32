@@ -158,7 +158,9 @@ This updates the name reported to HomeKit and for mDNS device discovery. The def
 
 ### Require Password
 
-If selected then all the action buttons _except reboot_, and access to the settings page, will require authentication. Default is not required.
+Turn on **Require Password** to restrict controls, settings and logs. Reboot stays available. Change the default password before enabling remote access.
+
+To keep door and sensor readings private, also select **Require sign-in to see door and sensor status**. Sign in on each browser that needs live readings. This also removes door and vehicle activity from mDNS. If a dashboard reads `/status.json`, check `includeSensitive` before interpreting a zero or false value.
 
 ### LED activity
 
@@ -287,7 +289,9 @@ If your network supports IPv6 then selecting this will allow ratgdo to acquire I
 
 If selected then you can enter a static IP address, network mask, gateway IP and DNS server IP. Note that if the address changes, then after reboot the web page will not automatically reload from the new IP address... you will need to manually connect to the ratgdo device at its new address. **Most users should NOT select static IP** as it is far safer to use DHCP to automatically configure the device.
 
-Ratgdo tests for network connection approximately 30 seconds after a reboot from a WiFi setting change. If this fails then the device will disable static IP and will attempt to reconnect to the network using DHCP.
+After you change the network settings, the controller checks whether the gateway responds to pings. If a new static IP gets no replies over four checks (about two minutes), the controller switches to DHCP. A gateway that blocks all pings can trigger this fallback.
+
+Once the gateway has answered, the controller tracks packet loss over two-minute windows. At 30% loss or more it reconnects WiFi. If the problem continues, it waits longer between retries.
 
 > [!NOTE]
 > You must provide an IP address for DNS (Domain Name Service), this is required to set the clock on ratgdo with Network Time Protocol (NTP). Most household gateway routers act as DNS servers so you can use the same IP address as the gateway.
@@ -536,6 +540,8 @@ has already found a fix.
 Great reliability improvements have been made in recent versions of the firmware, but it is possible that things can still go wrong. As noted above you should check that the door protocol is correctly set and if WiFi connection stability is suspected then, on ratgdo v2.5 devices, you select a specific WiFi version.
 
 The footer of the webpage displays useful information that can help project contributors assist with diagnosing a problem. The ratgdo is a low-memory device so monitoring actual memory usage is first place to start. Whenever you connect to the webpage, the firmware reports memory utilization... current available free heap, the lowest value that free heap has reached since last reboot.
+
+Use `/status.json` to compare readings over the same uptime. `freeHeap` shows the free internal memory now. `minHeap` records the low point since boot, including short dips between samples. `maxAllocHeap` is the largest block available right now. `minStack` and `minHomeSpanStack` report the least unused stack space in bytes for the main loop and HomeSpan.
 
 In addition the last reboot date and time is reported (calculated by subtracting up-time from current time).
 
