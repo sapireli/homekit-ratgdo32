@@ -1463,6 +1463,12 @@ function handleVehicleHomeKitToggle(checked) {
     setVehicleSensorOptionState(checked);
 }
 
+// A hidden opener timer must not send a cancellation on an unrelated save.
+function builtInTTCSettings(seconds) {
+    return effectiveGDOSecurityType(pendingProtocol ?? serverStatus.GDOSecurityType) == 2
+        ? ["builtInTTC", seconds] : [];
+}
+
 async function saveSettings() {
     const builtInMode = usesBuiltInTTC();
     let TTCseconds = Math.max(parseInt(document.getElementById("TTCseconds").value), 0);
@@ -1587,7 +1593,7 @@ async function saveSettings() {
         "wifiPhyMode", wifiPhyMode,
         "wifiPower", wifiPower,
         "TTCseconds", TTCseconds,
-        "builtInTTC", builtInTTC,
+        ...builtInTTCSettings(builtInTTC),
         "TTClight", TTClight,
         "vehicleThreshold", vehicleThreshold,
         "vehicleHomeKit", vehicleHomeKit,

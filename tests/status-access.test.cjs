@@ -145,3 +145,13 @@ test('GDOLIB enables button debounce with hardwired inputs', () => {
     assert.equal(element('dcDebounceDuration').disabled, true);
     assert.equal(element('dcBypassTTC').disabled, true);
 });
+
+test('only send built-in timer changes to a selected Security+ 2.0 opener', () => {
+    const { context } = dashboard();
+    context.serverStatus = { GDOSecurityType: 5, gdoDetectedType: 0 };
+    assert.deepEqual([...context.builtInTTCSettings(0)], []);
+    context.serverStatus.gdoDetectedType = 2;
+    assert.deepEqual([...context.builtInTTCSettings(0)], ['builtInTTC', 0]);
+    context.toggleDCOpenClose({ value: '1' });
+    assert.deepEqual([...context.builtInTTCSettings(0)], []);
+});
