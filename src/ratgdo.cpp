@@ -25,8 +25,6 @@
 #include <esp_core_dump.h>
 #include <esp_heap_caps.h>
 #include <atomic>
-#include <esp_heap_caps.h>
-#include <atomic>
 #include <esp_log.h>
 #include <ping/ping_sock.h>
 #include <esp_wifi.h>
