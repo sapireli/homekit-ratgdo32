@@ -401,6 +401,28 @@ void wifiBegin(const char *ssid, const char *pw)
     ESP_LOGI(TAG, "WiFi TX power: %d", (int)WiFi.getTxPower());
 }
 
+static void refresh_ipv4_config()
+{
+    if (rebooting || softAPmode)
+        return;
+
+    IPAddress localIP = WiFi.localIP();
+    if (localIP == IPAddress(0, 0, 0, 0))
+        return;
+
+    userConfig->set(cfg_localIP, localIP.toString().c_str());
+    userConfig->set(cfg_gatewayIP, WiFi.gatewayIP().toString().c_str());
+    userConfig->set(cfg_subnetMask, WiFi.subnetMask().toString().c_str());
+
+    // dnsIP() can return an IPv6 address from SLAAC. The UI stores IPv4 DNS;
+    // leave its saved value alone until a nonzero IPv4 DNS address is present.
+    IPAddress dnsIP = WiFi.dnsIP();
+    if (dnsIP.type() == IPv4 && dnsIP != IPAddress(0, 0, 0, 0))
+        userConfig->set(cfg_nameserverIP, dnsIP.toString().c_str());
+
+    notify_new_ipv4_address();
+}
+
 void connectionCallback(int count)
 {
     if (rebooting)
@@ -417,14 +439,7 @@ void connectionCallback(int count)
     if (softAPmode)
         return;
 
-    // IPv4 Config
-    userConfig->set(cfg_localIP, WiFi.localIP().toString().c_str());
-    userConfig->set(cfg_gatewayIP, WiFi.gatewayIP().toString().c_str());
-    userConfig->set(cfg_subnetMask, WiFi.subnetMask().toString().c_str());
-
-    // Only update cfg_nameserverIP if it is an IPv4 address. .dnsIP() can return an IPv6 address if we have one from SLAAC
-    if (WiFi.dnsIP().type() == IPv4)
-        userConfig->set(cfg_nameserverIP, WiFi.dnsIP().toString().c_str());
+    refresh_ipv4_config();
 
     // With WiFi connected, we can now initialize the rest of our app.
 #ifdef USE_GDOLIB
@@ -462,11 +477,13 @@ void WiFiGotIP(WiFiEvent_t event, WiFiEventInfo_t info)
                 }
                 strlcat(ipv6_addresses, addrStr.c_str(), sizeof(ipv6_addresses));
             }
+            notify_new_ipv6_address();
         }
     }
     else if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP)
     {
-        // Got IPv4 address
+        // A DHCP renewal can come after the first IPv6 connection callback.
+        refresh_ipv4_config();
         ESP_LOGI(TAG, "Received IPv4 Address: %s", IPAddress(info.got_ip.ip_info.ip.addr).toString().c_str());
     }
     else
@@ -809,11 +826,6 @@ void setup_homekit()
     // homeSpan.setLogLevel(0); Zero is default (top level messages only), comment out so can be controlled by Improv setup.
     homeSpan.setSketchVersion(AUTO_VERSION);
     homeSpan.setHostNameSuffix("");
-    // HomeSpan calls WiFi.begin() directly on connect/reconnect, so set the DHCP hostname here too
-    homeSpan.setWifiBegin([](const char *s, const char *p)
-                          {
-        WiFi.hostname(device_name_rfc952);
-        WiFi.begin(s, p); });
     homeSpan.setPortNum(5556);
     // We will manage LED flashing ourselves
     // homeSpan.setStatusPin(LED_BUILTIN);
