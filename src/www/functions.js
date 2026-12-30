@@ -168,6 +168,8 @@ function updateProtocolOptions(value) {
     document.getElementById("useToggle").disabled = (effective != 2);
     document.getElementById("lightHomeKit").disabled = (value == 3);
     document.getElementById("motionMotion").disabled = (effective != 2);
+    document.getElementById("motionWallPanelLabel").textContent = serverStatus.gdoAutoAvailable
+        ? "Wall Panel (button events)" : "Wall Panel";
     toggleHardwiredBypassRow();
 }
 

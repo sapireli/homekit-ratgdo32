@@ -134,6 +134,8 @@ test('Sec+ 2.0 wall panel updates do not discard a pending switch to local close
 test('GDOLIB enables button debounce with hardwired inputs', () => {
     const { context, element } = dashboard();
     context.serverStatus.gdoAutoAvailable = true;
+    context.toggleDCOpenClose({ value: '2' });
+    assert.equal(element('motionWallPanelLabel').textContent, 'Wall Panel (button events)');
     element('dcOpenClose').checked = true;
     context.toggleHardwiredBypassRow();
     assert.equal(element('dcDebounceDuration').disabled, false);

@@ -508,7 +508,8 @@ static void gdo_event_handler(const gdo_status_t *status, gdo_cb_event_t event, 
             userConfig->set(cfg_motionTriggers, motionTriggers.asInt);
             enable_service_homekit_motion(false); // ESP32 with HomeSpan can do this without reboot
         }
-        notify_homekit_motion(status->motion == gdo_motion_state_t::GDO_MOTION_STATE_DETECTED);
+        if (motionTriggers.bit.motion)
+            notify_homekit_motion(status->motion == gdo_motion_state_t::GDO_MOTION_STATE_DETECTED);
         break;
     case GDO_CB_EVENT_BATTERY:
         ESP_LOGI(TAG, "GDO event: Battery: %s", gdo_battery_state_to_string(status->battery));
@@ -517,7 +518,11 @@ static void gdo_event_handler(const gdo_status_t *status, gdo_cb_event_t event, 
     case GDO_CB_EVENT_BUTTON:
         ESP_LOGI(TAG, "GDO event: Button: %s", gdo_button_state_to_string(status->button));
         if (status->button == GDO_BUTTON_STATE_PRESSED)
+        {
+            if (motionTriggers.bit.doorKey)
+                notify_homekit_motion(true);
             manual_recovery();
+        }
         break;
     case GDO_CB_EVENT_MOTOR:
         ESP_LOGI(TAG, "GDO event: Motor: %s", gdo_motor_state_to_string(status->motor));
