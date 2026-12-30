@@ -970,6 +970,7 @@
     TTCtext = document.getElementById("TTCsecondsValue");
     TTCtext.innerText = ((TTCslider.value <= 10) ? TTCslider.value : (TTCslider.value <= 20) ? ((TTCslider.value - 10) * 5) + 10 : 300);
     TTCslider.oninput = function () {
+      timerEdited = true;
       if (this.value > 0) {
         TTCtext.innerText = ((this.value <= 10) ? this.value :
           (this.value <= 20) ? ((this.value - 10) * 5) + 10 : 300);
@@ -981,15 +982,21 @@
       document.getElementById("TTCwarning").style.display = (this.value < 5) ? "inline" : "none";
     };
     document.getElementById("TTClight").onclick = function () {
+      timerEdited = true;
       document.getElementById("TTCwarning2").style.display = (this.checked) ? "none" : "inline";
     };
 
     // Built-in (door opener) close delay slider: 0 = off, 1-10 minutes
     document.getElementById("builtInTTC").oninput = function () {
+      timerEdited = true;
       updateBuiltInLabel(this.value);
     };
-    document.getElementById("ttcModeLocal").onchange = applyTTCMode;
-    document.getElementById("ttcModeBuiltIn").onchange = applyTTCMode;
+    function changeTTCMode() {
+      timerEdited = true;
+      applyTTCMode();
+    }
+    document.getElementById("ttcModeLocal").onchange = changeTTCMode;
+    document.getElementById("ttcModeBuiltIn").onchange = changeTTCMode;
 
     // Vehicle distance threshold slider
     vDistSlider = document.getElementById("vehicleThreshold");

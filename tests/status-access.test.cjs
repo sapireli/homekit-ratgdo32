@@ -53,3 +53,80 @@ test('turning off password protection disables the sensitive setting', () => {
     assert.equal(element('protectSensitive').disabled, true);
     assert.equal(element('lightButton').disabled, false);
 });
+
+test('Auto detection enables opener-only controls without overriding the wall-panel draft', () => {
+    const { context, element } = dashboard();
+    context.serverStatus = { GDOSecurityType: 5, gdoAutoAvailable: true, gdoDetectedType: 0, builtInTTC: 0 };
+    context.setElementsFromStatus(context.serverStatus);
+    assert.equal(element('gdosecauto').checked, true);
+    assert.equal(element('builtInTTCrow').style.display, 'none');
+    assert.equal(element('useToggle').disabled, true);
+    context.serverStatus.gdoDetectedType = 2;
+    context.setElementsFromStatus({ gdoDetectedType: 2 });
+    assert.equal(element('builtInTTCrow').style.display, 'table-row');
+    assert.equal(element('useToggle').disabled, false);
+
+    element('gdosecauto').checked = false;
+    element('gdosec1wp').checked = true;
+    context.toggleDCOpenClose({ value: '4' });
+    assert.equal(element('builtInTTCrow').style.display, 'none');
+    assert.equal(element('motionMotion').disabled, true);
+    assert.equal(element('dcOpenClose').disabled, false);
+    context.setElementsFromStatus({ gdoDetectedType: 2 });
+    assert.equal(element('gdosec1wp').checked, true);
+    assert.equal(element('gdosecauto').checked, false);
+    assert.equal(element('builtInTTCrow').style.display, 'none');
+});
+
+test('switching between dry contact, Sec+ 2.0 and Auto preserves the edited close method and duration', () => {
+    const { context, element } = dashboard();
+    context.serverStatus = { GDOSecurityType: 5, gdoAutoAvailable: true, gdoDetectedType: 2,
+        builtInTTC: 120, builtInTTCremaining: 30, builtInTTChold: false };
+    context.setElementsFromStatus(context.serverStatus);
+    assert.equal(element('ttcHoldButton').value, 'Hold');
+    vm.runInContext('timerEdited = true;', context);
+    element('builtInTTC').value = '7';
+    context.updateBuiltInLabel('7');
+    element('gdodrycontact').checked = true;
+    context.toggleDCOpenClose({ value: '3' });
+    assert.equal(element('localTTCrow').style.display, '');
+    assert.equal(element('dcOpenClose').disabled, true);
+    assert.equal(element('dcDebounceDuration').disabled, false);
+    assert.equal(context.usesBuiltInTTC(), false);
+    // Status and hold describe the actual door even while a different protocol is selected in Settings.
+    context.serverStatus.builtInTTChold = true;
+    context.setElementsFromStatus({ builtInTTChold: true, builtInTTCremaining: 22, builtInTTC: 120 });
+    assert.equal(element('ttcHoldButton').value, 'Release');
+    assert.equal(element('builtInTTC').value, '7');
+    assert.equal(element('builtInTTCValue').innerText, '7');
+    element('gdodrycontact').checked = false;
+    context.toggleDCOpenClose({ value: '2' });
+    assert.equal(context.usesBuiltInTTC(), true);
+    assert.equal(element('builtInSliderRow').style.display, '');
+    assert.equal(element('localTTClightRow').style.display, 'none');
+    context.toggleDCOpenClose({ value: '5' });
+    assert.equal(context.usesBuiltInTTC(), true);
+    context.serverStatus.gdoDetectedType = 1;
+    context.setElementsFromStatus({ gdoDetectedType: 1 });
+    assert.equal(context.usesBuiltInTTC(), false);
+    assert.equal(element('ttcHoldButton').style.display, 'none');
+    assert.equal(element('builtInTTC').value, '7');
+});
+
+test('Sec+ 2.0 wall panel updates do not discard a pending switch to local close', () => {
+    const { context, element } = dashboard();
+    context.serverStatus = { GDOSecurityType: 2, builtInTTC: 120, TTCseconds: 0, TTClight: true };
+    context.setElementsFromStatus(context.serverStatus);
+    assert.equal(context.usesBuiltInTTC(), true);
+    element('ttcModeBuiltIn').checked = false;
+    element('ttcModeLocal').checked = true;
+    element('TTCseconds').value = '8';
+    element('TTClight').checked = false;
+    vm.runInContext('timerEdited = true;', context);
+    context.applyTTCMode();
+    context.setElementsFromStatus({ builtInTTC: 360, TTCseconds: 0, TTClight: true });
+    assert.equal(context.usesBuiltInTTC(), false);
+    assert.equal(element('TTCseconds').value, '8');
+    assert.equal(element('TTClight').checked, false);
+    assert.equal(element('localTTCrow').style.display, '');
+});

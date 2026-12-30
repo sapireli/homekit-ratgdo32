@@ -150,15 +150,26 @@ function toggleSyslog() {
     }
 }
 
+// Live protocol detection can finish while a user is editing Settings.
+let pendingProtocol;
+let timerEdited = false;
+
 function toggleDCOpenClose(radio) {
-    let value = radio.value;
+    pendingProtocol = Number(radio.value);
+    updateProtocolOptions(pendingProtocol);
+}
+
+function updateProtocolOptions(value) {
+    const effective = effectiveGDOSecurityType(value);
+    document.getElementById("builtInTTCrow").style.display = (effective == 2) ? "table-row" : "none";
+    applyTTCMode();
     document.getElementById("dcOpenClose").disabled = (value == 3);
     document.getElementById("obstFromStatus").disabled = (value == 3);
-    document.getElementById("useToggle").disabled = (value != 2);
+    document.getElementById("useToggle").disabled = (effective != 2);
     document.getElementById("lightHomeKit").disabled = (value == 3);
     document.getElementById("dcDebounceDurationRow").style.opacity = (value == 3) ? 1 : 0.5;
     document.getElementById("dcDebounceDuration").disabled = (value != 3);
-    document.getElementById("motionMotion").disabled = (value != 2);
+    document.getElementById("motionMotion").disabled = (effective != 2);
     toggleHardwiredBypassRow();
 }
 
@@ -336,9 +347,13 @@ function updateBuiltInLabel(mins) {
 }
 
 // Show only the controls that apply to the selected close method
+function usesBuiltInTTC() {
+    return effectiveGDOSecurityType(pendingProtocol ?? serverStatus.GDOSecurityType) == 2 &&
+        document.getElementById("ttcModeBuiltIn").checked;
+}
+
 function applyTTCMode() {
-    const available = document.getElementById("builtInTTCrow").style.display != "none";
-    const builtIn = available && document.getElementById("ttcModeBuiltIn").checked;
+    const builtIn = usesBuiltInTTC();
     document.getElementById("localTTCrow").style.display = builtIn ? "none" : "";
     document.getElementById("localTTClightRow").style.display = builtIn ? "none" : "";
     document.getElementById("builtInSliderRow").style.display = builtIn ? "" : "none";
@@ -346,8 +361,7 @@ function applyTTCMode() {
 }
 
 // Door protocol in effect. Auto (5) uses the protocol gdolib detected, which is 0 until detection completes.
-function effectiveGDOSecurityType() {
-    const value = serverStatus.GDOSecurityType;
+function effectiveGDOSecurityType(value = serverStatus.GDOSecurityType) {
     return (value == 5) ? (serverStatus.gdoDetectedType || 0) : value;
 }
 
@@ -356,35 +370,27 @@ function renderGDOSecurityType() {
     const effective = effectiveGDOSecurityType();
     const detectedLabel = (effective == 1) ? "Sec+" : (effective == 2) ? "Sec+&nbsp;2.0" : "detecting";
     document.getElementById("GDOSecurityType").innerHTML = (value == 1) ? "Sec+" : (value == 4) ? "Sec+&nbsp;w/&nbsp;Wall&nbsp;Panel" : (value == 2) ? "Sec+&nbsp;2.0" : (value == 5) ? `Auto&nbsp;(${detectedLabel})` : "Dry&nbsp;Contact";
-    document.getElementById("gdosec1").checked = (value == 1);
-    document.getElementById("gdosec1wp").checked = (value == 4);
-    document.getElementById("gdosec2").checked = (value == 2);
-    document.getElementById("gdodrycontact").checked = (value == 3);
-    document.getElementById("gdosecauto").checked = (value == 5);
+    if (pendingProtocol === undefined) {
+        document.getElementById("gdosec1").checked = (value == 1);
+        document.getElementById("gdosec1wp").checked = (value == 4);
+        document.getElementById("gdosec2").checked = (value == 2);
+        document.getElementById("gdodrycontact").checked = (value == 3);
+        document.getElementById("gdosecauto").checked = (value == 5);
+    }
     document.getElementById("gdosecautoSpan").style.display = serverStatus.gdoAutoAvailable ? "" : "none";
-    document.getElementById("builtInTTCrow").style.display = (effective == 2) ? "table-row" : "none";
-    if (effective != 2) showTTCwarning(0, 0, false);
-    applyTTCMode();
+    updateProtocolOptions(pendingProtocol ?? value);
+    showTTCwarning(serverStatus.builtInTTC, serverStatus.builtInTTCremaining, serverStatus.builtInTTChold);
     document.getElementById("lockButton").style.display = (value != 3) ? "inline-block" : "none";
     document.getElementById("doorButton").style.margin = (value != 3) ? "" : "auto"; // auto will center the button
     document.getElementById("lightButton").style.display = (value != 3) ? "inline-block" : "none";
     document.getElementById("lockLightRow").style.display = (value != 3) ? "table-row" : "none";
-    document.getElementById("dcOpenClose").disabled = (value == 3);
-    document.getElementById("obstFromStatus").disabled = (value == 3);
-    document.getElementById("useToggle").disabled = (effective != 2);
-    document.getElementById("lightHomeKit").disabled = (value == 3);
-    document.getElementById("dcDebounceDurationRow").style.opacity = (value == 3) ? 1 : 0.5;
-    document.getElementById("dcDebounceDuration").disabled = (value != 3);
-    document.getElementById("motionMotion").disabled = (effective != 2);
-    toggleHardwiredBypassRow();
 }
 
 // Show or hide the warning about GDO's built-in automatic close timer
 function showTTCwarning(TTCvalue, TTCremaining, TTChold) {
     // built-in automatic close only exists on Sec+ 2.0, otherwise the software Door Close Delay is used
-    if (serverStatus.includeSensitive === false || TTCvalue == 0 || effectiveGDOSecurityType() != 2) {
+    if (serverStatus.includeSensitive === false || !TTCvalue || effectiveGDOSecurityType() != 2) {
         // built-in automatic close is off, hide the warning
-        updateBuiltInLabel(0);
         document.getElementById("autoCloseWarning").style.display = "none";
         document.getElementById("ttcHoldButton").style.display = "none";
     }
@@ -419,9 +425,6 @@ function showTTCwarning(TTCvalue, TTCremaining, TTChold) {
             document.getElementById("autoCloseValue").innerHTML = `set&nbsp;for&nbsp;${mins}${secs}&nbsp;minutes`;
         }
         // And make everything visible
-        document.getElementById("builtInTTCValue").innerText = Math.floor(TTCvalue / 60);;
-        document.getElementById("builtInUnits").style.display = "inline";
-        document.getElementById("builtInWarning").style.display = "inline";
         document.getElementById("autoCloseWarning").style.display = "";
     }
 }
@@ -435,6 +438,8 @@ function setStatusAccess(allowed) {
         document.getElementById(button).disabled = !allowed;
     }
     if (!allowed) {
+        pendingProtocol = undefined;
+        timerEdited = false;
         if (typeof showMainpage === "function") showMainpage();
         document.getElementById("autoCloseWarning").style.display = "none";
         document.getElementById("ttcActive").style.display = "none";
@@ -510,6 +515,7 @@ function setElementsFromStatus(status) {
                 break;
             case "GDOSecurityType":
             case "gdoDetectedType":
+            case "gdoAutoAvailable":
                 renderGDOSecurityType();
                 break;
             case "pinBasedObst":
@@ -548,6 +554,7 @@ function setElementsFromStatus(status) {
                 document.getElementById("rebootHours").value = value / 60 / 60;
                 break;
             case "TTCseconds":
+                if (timerEdited) break;
                 document.getElementById(key).value = (value <= 10) ? value : (value <= 20) ? (value - 10) / 5 + 10 : 21;
                 if (value > 0) {
                     document.getElementById("TTCsecondsValue").innerText = value;
@@ -559,10 +566,12 @@ function setElementsFromStatus(status) {
                 document.getElementById("TTCwarning").style.display = (value < 5) ? "inline" : "none";
                 break;
             case "builtInTTC":
-                document.getElementById(key).value = Math.min(Math.round(value / 60), 10);
-                document.getElementById("ttcModeBuiltIn").checked = (value > 0);
-                document.getElementById("ttcModeLocal").checked = (value == 0);
-                applyTTCMode();
+                if (!timerEdited) {
+                    document.getElementById(key).value = Math.min(Math.round(value / 60), 10);
+                    document.getElementById("ttcModeBuiltIn").checked = (value > 0);
+                    document.getElementById("ttcModeLocal").checked = (value == 0);
+                    applyTTCMode();
+                }
                 // We have to use global serverStatus rather than local status as local one only contains
                 // values to be updated... which may not include the other built-in TTC values
                 showTTCwarning(value, serverStatus.builtInTTCremaining, serverStatus.builtInTTChold);
@@ -652,6 +661,7 @@ function setElementsFromStatus(status) {
                 document.getElementById(key).checked = value;
                 break;
             case "TTClight":
+                if (timerEdited) break;
                 document.getElementById(key).checked = value;
                 document.getElementById("TTCwarning2").style.display = (value) ? "none" : "inline";
                 break;
@@ -1451,8 +1461,7 @@ function handleVehicleHomeKitToggle(checked) {
 }
 
 async function saveSettings() {
-    const builtInMode = document.getElementById("builtInTTCrow").style.display != "none" &&
-        document.getElementById("ttcModeBuiltIn").checked;
+    const builtInMode = usesBuiltInTTC();
     let TTCseconds = Math.max(parseInt(document.getElementById("TTCseconds").value), 0);
     if (isNaN(TTCseconds) || builtInMode) TTCseconds = 0;
     TTCseconds = (TTCseconds <= 10) ? TTCseconds : (TTCseconds <= 20) ? ((TTCseconds - 10) * 5) + 10 : 300;
