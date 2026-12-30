@@ -201,6 +201,28 @@ const gpio_num_t AHT20_SDA_PIN = (gpio_num_t)AHT20_SDA_GPIO;
 const gpio_num_t AHT20_SCL_PIN = (gpio_num_t)AHT20_SCL_GPIO;
 #endif // USE_AHT20
 
+#if defined(USE_GDOLIB) && defined(RATGDO32_DISCO)
+constexpr bool discrete_pin_available(gpio_num_t pin)
+{
+    if (pin == GPIO_NUM_0)
+        return true;
+#ifdef USE_AHT20
+    if (pin == AHT20_SDA_PIN || pin == AHT20_SCL_PIN)
+        return false;
+#endif
+#ifdef GRGDO1_V3
+    if (pin >= GPIO_NUM_24 && pin <= GPIO_NUM_30)
+        return false;
+#endif
+    return GPIO_IS_VALID_OUTPUT_GPIO(pin) && pin != SENSOR_SDA_PIN && pin != SENSOR_SCL_PIN &&
+           pin != INPUT_OBST_PIN && pin != UART_TX_PIN && pin != UART_RX_PIN &&
+           pin != DRY_CONTACT_OPEN_PIN && pin != DRY_CONTACT_CLOSE_PIN &&
+           pin != DRY_CONTACT_LIGHT_PIN && pin != LED_BUILTIN_PIN;
+}
+static_assert(discrete_pin_available(DISCRETE_OPEN_PIN), "Discrete open conflicts with a reserved GPIO");
+static_assert(discrete_pin_available(DISCRETE_CLOSE_PIN), "Discrete close conflicts with a reserved GPIO");
+#endif
+
 enum GarageDoorCurrentState : uint8_t
 {
     CURR_OPEN = Characteristic::CurrentDoorState::OPEN,
