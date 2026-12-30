@@ -73,7 +73,7 @@ struct WiFiClient {
     void stop() { live = false; ++stops; }
     void setNoDelay(bool) {}
     void setTimeout(int) {}
-    IPAddress remoteIP() { return {}; }
+    IPAddress remoteIP() { return 7; }
 };
 struct Ticker {
     std::function<void()> fn;
@@ -93,6 +93,7 @@ struct Server {
 } server;
 void handle_notfound() { ++notFound; }
 static bool web_setup_done = true;
+static bool protectSensitive = false;
 static uint32_t subscriptionCount;
 // STRUCT
 // LOCK
@@ -122,6 +123,16 @@ int main() {
     SSEBroadcastState("line", LOG_MESSAGE); assert(events == 2);
     otherTask = false;
     assert(depth == 0);
+
+    // Only the authenticated subscriber gets private updates.
+    auto &guest = subscription[3];
+    guest.SSEconnected = true;
+    guest.client = s.client;
+    s.authorized = true;
+    protectSensitive = true;
+    SSEBroadcastState("{}", RATGDO_STATUS);
+    assert(events == 3);
+    guest.SSEconnected = false;
 
     // A stream request for another id, or an empty one, never takes a slot's client.
     server.a0 = "other"; server.c.id = 9;

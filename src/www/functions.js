@@ -377,7 +377,7 @@ function setElementsFromStatus(status) {
     // However if this is called because server is notifying us of a status change, then the object contains
     // only those values that have changed. upTime value will always be included, but that is the only one.
     let date = new Date();
-    let includeSensitive = (status.includeSensitive === true);
+    let includeSensitive = status.includeSensitive ?? serverStatus.includeSensitive;
     if (status.timeZone) {
         // Do timezone first, as some other values depend on this
         // for correct time calculation / display.
@@ -1403,6 +1403,10 @@ async function checkAuth(loader = true) {
         await new Promise(r => setTimeout(r, 50));
         if (response.status == 200) {
             auth = true;
+            if (serverStatus?.includeSensitive === false && typeof evtSource !== "undefined") {
+                evtSource?.close();
+                checkStatus();
+            }
         }
         else if (response.status == 401) {
             console.warn("401 Not Authenticated");
