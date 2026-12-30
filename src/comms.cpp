@@ -762,6 +762,8 @@ void setup_comms()
                 return;
             }
         }
+        // GDOLIB selects its obstruction input at init, including in auto mode.
+        garage_door.pinModeObstructionSensor = !gdo_conf.obst_from_status && gdo_conf.obst_in_pin > 0;
         if ((err = gdo_start(gdo_event_handler, NULL)) != ESP_OK)
         {
             ESP_LOGE(TAG, "gdo_start failed with error: %d", err);
@@ -797,6 +799,8 @@ void setup_comms()
             ESP_LOGE(TAG, "gdo_init failed with error: %d", err);
             return;
         }
+        // GDOLIB selects its obstruction input at init, including in auto mode.
+        garage_door.pinModeObstructionSensor = !gdo_conf.obst_from_status && gdo_conf.obst_in_pin > 0;
         if ((err = gdo_start(gdo_event_handler, NULL)) != ESP_OK)
         {
             ESP_LOGE(TAG, "gdo_start failed with error: %d", err);
