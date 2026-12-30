@@ -16,7 +16,7 @@ async function check(installed, latest) {
         document: { getElementById: element },
         setInterval() {}, clearInterval() {},
         fetch: async () => ({ status: 200, json: async () => [{ tag_name: latest, prerelease: false,
-            created_at: '2026-01-01T00:00:00Z', assets: [{ name: `homekit-ratgdo32-${latest}.firmware.bin`,
+            created_at: '2026-01-01T00:00:00Z', assets: [{ name: `homekit-grgdo1-rev2-${latest}.firmware.bin`,
                 content_type: 'application/octet-stream' }] }] }),
     });
     vm.runInContext(readFileSync('src/www/functions.js', 'utf8'), context);
