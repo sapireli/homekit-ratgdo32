@@ -28,6 +28,7 @@
 // Logger tag
 static const char *TAG = "ratgdo-vehicle";
 bool vehicle_setup_done = false;
+bool vehicle_bus_ready = false;
 bool vehicle_setup_error = false;
 
 VL53L1X distanceSensor(&Wire, SENSOR_SHUTDOWN_PIN);
@@ -136,6 +137,7 @@ static void probe_vehicle()
     nvRam->write(nvram_has_distance, 1);
     vehicleThresholdDistance = userConfig->getVehicleThreshold() * 10; // convert centimeters to millimeters
     // setup_homekit() creates the accessory after homeSpan.begin().
+    vehicle_bus_ready = true;
     vehicle_setup_done = true;
 }
 
@@ -168,6 +170,19 @@ void vehicle_loop()
 {
     if (!vehicle_setup_done)
         return;
+
+    // A temporary AHT20 bus switch can fail to reattach the distance
+    // sensor. Keep its library off an uninitialized bus and retry later.
+    if (!vehicle_bus_ready)
+    {
+        static uint32_t lastAttempt = 0;
+        if (millis() - lastAttempt < 1000)
+            return;
+        lastAttempt = millis();
+        vehicle_bus_ready = Wire.begin(SENSOR_SDA_PIN, SENSOR_SCL_PIN);
+        if (!vehicle_bus_ready)
+            return;
+    }
 
     uint8_t dataReady = 0;
     uint8_t status = 0;

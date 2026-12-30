@@ -1,101 +1,163 @@
 /****************************************************************************
- * RATGDO HomeKit
+ * RATGDO HomeKit for ESP32
  * https://ratcloud.llc
  * https://github.com/PaulWieland/ratgdo
  *
- * Copyright (c) 2023-25 David A Kerr... https://github.com/dkerr64/
+ * Copyright (c) 2023-26 David A Kerr... https://github.com/dkerr64/
  * All Rights Reserved.
  * Licensed under terms of the GPL-3.0 License.
  *
+ * Contributions acknowledged from
+ * GelidusResearch... https://github.com/GelidusResearch
+ *
  */
-
-// RATGDO project includes
-#include "aht20.h"
-
-bool aht20_detected = false;
-
 #ifdef USE_AHT20
-
 // Arduino includes
 #include <Wire.h>
-#include <Adafruit_AHTX0.h>
 
 // RATGDO project includes
 #include "ratgdo.h"
-#include "config.h"
 #include "vehicle.h"
+#include "provision.h"
+#include "aht20.h"
 
 // Logger tag
 static const char *TAG = "ratgdo-aht20";
 
-static const uint8_t AHT20_I2C_ADDRESS = 0x38;
+// From the Aosong AHT20 datasheet, sections 5.3 and 5.4
+static const uint8_t AHT20_ADDRESS = 0x38;
+static const uint8_t AHT20_INIT[] = {0xBE, 0x08, 0x00};
+static const uint8_t AHT20_TRIGGER[] = {0xAC, 0x33, 0x00};
+static const uint8_t AHT20_BUSY = 0x80;
+static const uint8_t AHT20_CALIBRATED = 0x08;
+static const _millis_t AHT20_MEASURE_MS = 100; // datasheet: wait 80ms
 
-static Adafruit_AHTX0 aht;
+bool aht20_detected = false;
+static bool measuring = false;
+static bool triggered = false;
+static _millis_t measureStart = 0;
 
-// The VL53L1X and AHT20 share the single Wire controller on different pins,
-// so the bus is switched to the AHT20 pins for each access and back again.
-static bool select_aht20_bus()
+// Wire's default 50ms timeout bounds every transfer
+static bool aht20_command(const uint8_t *cmd)
 {
+    Wire.beginTransmission(AHT20_ADDRESS);
+    const size_t written = Wire.write(cmd, 3);
+    return Wire.endTransmission() == 0 && written == 3;
+}
+
+// Datasheet section 6: 20 bits of humidity, then 20 bits of temperature
+static void aht20_decode(const uint8_t *data, float &celsius, float &humidity)
+{
+    uint32_t rawHumidity = ((uint32_t)data[1] << 12) | (data[2] << 4) | (data[3] >> 4);
+    uint32_t rawTemperature = ((uint32_t)(data[3] & 0x0F) << 16) | (data[4] << 8) | data[5];
+    humidity = rawHumidity * 100.0f / (1 << 20);
+    celsius = rawTemperature * 200.0f / (1 << 20) - 50;
+}
+
+static bool aht20_probe()
+{
+    Wire.beginTransmission(AHT20_ADDRESS);
+    if (Wire.endTransmission() != 0 || Wire.requestFrom(AHT20_ADDRESS, (size_t)1) != 1)
+        return false;
+    // Initialize it if the status byte isn't calibrated, then wait 10ms
+    const int status = Wire.read();
+    if (status < 0 || (status & AHT20_BUSY))
+        return false;
+    if (!(status & AHT20_CALIBRATED))
+    {
+        if (!aht20_command(AHT20_INIT))
+            return false;
+        delay(10);
+    }
+    return true;
+}
+
+// Rev1 shares SDA/SCL. Rev2 uses reversed pins and Rev3 uses another port.
+// Both callers run on the Arduino loop. Keep Wire on the VL53L1X between
+// transfers, including the time the AHT20 spends measuring.
+static bool separate_pins()
+{
+    return vehicle_setup_done && (AHT20_SDA_PIN != SENSOR_SDA_PIN || AHT20_SCL_PIN != SENSOR_SCL_PIN);
+}
+
+static bool select_aht20()
+{
+    if (!separate_pins())
+        return true;
     Wire.end();
+    vehicle_bus_ready = false;
     return Wire.begin(AHT20_SDA_PIN, AHT20_SCL_PIN);
 }
 
-static void restore_sensor_bus()
+static void restore_distance_bus()
 {
-    Wire.end();
-    if (vehicle_setup_done)
-        Wire.begin(SENSOR_SDA_PIN, SENSOR_SCL_PIN);
+    if (separate_pins())
+    {
+        Wire.end();
+        vehicle_bus_ready = Wire.begin(SENSOR_SDA_PIN, SENSOR_SCL_PIN);
+    }
 }
 
 void setup_aht20()
 {
-    ESP_LOGI(TAG, "=== Probing for AHT20 temperature/humidity sensor ===");
-
-    delay(250);
-
-    bool found = select_aht20_bus() && aht.begin(&Wire);
-    restore_sensor_bus();
-
-    if (!found)
-    {
-        ESP_LOGE(TAG, "AHT20 I2C initialization failed");
+    if (aht20_detected || AHT20_SDA_PIN == GPIO_NUM_NC || AHT20_SCL_PIN == GPIO_NUM_NC)
         return;
-    }
 
-    ESP_LOGI(TAG, "AHT20 detected and initialized");
-    aht20_detected = true;
-}
-
-bool read_aht20(float &tempC, float &humidity)
-{
-    if (!aht20_detected)
-        return false;
-
-    if (!select_aht20_bus())
+    if (vehicle_setup_done)
     {
-        restore_sensor_bus();
-        return false;
+        aht20_detected = select_aht20() && aht20_probe();
+        restore_distance_bus();
     }
-    sensors_event_t humidityEvent, tempEvent;
-    bool ok = aht.getEvent(&humidityEvent, &tempEvent);
-    restore_sensor_bus();
-    if (!ok)
-        return false;
-
-    tempC = tempEvent.temperature;
-    humidity = humidityEvent.relative_humidity;
-    return !isnan(tempC) && !isnan(humidity);
+    else
+    {
+#ifdef GRGDO1_V1
+        release_serial_console_for_i2c();
+#endif
+        aht20_detected = Wire.begin(AHT20_SDA_PIN, AHT20_SCL_PIN) && aht20_probe();
+        if (!aht20_detected)
+        {
+            Wire.end();
+#ifdef GRGDO1_V1
+            restore_serial_console_after_i2c();
+#endif
+        }
+    }
+    ESP_LOGI(TAG, "AHT20 temperature/humidity sensor %s", aht20_detected ? "found" : "not found");
 }
 
-#else // !USE_AHT20
-
-void setup_aht20() {}
-
-bool read_aht20(float &tempC, float &humidity)
+void aht20_start()
 {
-    (void)tempC;
-    (void)humidity;
-    return false;
+    if (!aht20_detected || measuring)
+        return;
+    triggered = select_aht20() && aht20_command(AHT20_TRIGGER);
+    restore_distance_bus();
+    measureStart = _millis();
+    measuring = true;
 }
 
+bool aht20_read(float &celsius, float &humidity)
+{
+    if (!measuring || _millis() - measureStart < AHT20_MEASURE_MS)
+        return false;
+    measuring = false;
+
+    uint8_t data[6];
+    const bool received = triggered && select_aht20() &&
+                          Wire.requestFrom(AHT20_ADDRESS, sizeof(data)) == sizeof(data);
+    if (received)
+    {
+        for (uint8_t &b : data)
+            b = Wire.read();
+    }
+    if (triggered)
+        restore_distance_bus();
+    if (received && !(data[0] & AHT20_BUSY) && (data[0] & AHT20_CALIBRATED))
+    {
+        aht20_decode(data, celsius, humidity);
+        return true;
+    }
+    ESP_LOGW(TAG, "AHT20 read failed");
+    celsius = humidity = NAN;
+    return true;
+}
 #endif // USE_AHT20

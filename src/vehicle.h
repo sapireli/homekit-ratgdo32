@@ -24,4 +24,5 @@ extern int16_t vehicleThresholdDistance;
 extern char vehicleStatus[];
 extern bool vehicleStatusChange;
 extern bool vehicle_setup_done;
+extern bool vehicle_bus_ready;
 extern _millis_t lastVehicleChangeAt;
