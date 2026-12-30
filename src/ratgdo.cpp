@@ -161,8 +161,6 @@ static void link_watch_verify_static_ip();
 // intercept esp_wifi_init() using the linker --wrap option, see platformio.ini
 const int WIFI_MAX_DYNAMIC_RX_BUFFERS = 16;
 
-int OriginalDynamicRxBufNum = -1;
-
 extern "C" esp_err_t __real_esp_wifi_init(const wifi_init_config_t *config);
 extern "C" esp_err_t __wrap_esp_wifi_init(const wifi_init_config_t *config)
 {
