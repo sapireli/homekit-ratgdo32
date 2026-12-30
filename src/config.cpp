@@ -14,6 +14,10 @@
  */
 
 // ESP system files
+#include <cerrno>
+#include <climits>
+#include <cstdlib>
+
 #ifdef ESP8266
 #include <LittleFS.h>
 #include <ESP8266WiFi.h>
@@ -41,6 +45,25 @@
 
 // Logger tag
 static const char *TAG = "ratgdo-config";
+
+// Settings arrive as text from HTTP/CLI. Reject invalid or overflowing values
+// without exceptions, and before changing RAM, NVRAM or hardware state.
+static bool parseConfigInt(const char *text, int &value)
+{
+    if (!text)
+        return false;
+    errno = 0;
+    char *end = nullptr;
+    const long parsed = strtol(text, &end, 10);
+    if (end == text || errno == ERANGE || parsed < INT_MIN || parsed > INT_MAX)
+        return false;
+    while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')
+        ++end;
+    if (*end)
+        return false;
+    value = static_cast<int>(parsed);
+    return true;
+}
 
 char default_device_name[DEVICE_NAME_SIZE] = "";
 #ifndef ESP8266
@@ -225,10 +248,14 @@ bool setDeviceName(const std::string &key, const char *name, configSetting *acti
 bool helperWiFiPower(const std::string &key, const char *value, configSetting *action)
 {
     // Only reboot if value has changed
-    if (std::get<int>(action->value) != std::stoi(value))
+    int parsed;
+    if (!parseConfigInt(value, parsed))
+        return false;
+    if (std::get<int>(action->value) != parsed)
     {
         ESP_LOGI(TAG, "Setting WiFi power to: %s", value);
-        userConfig->set(key, value);
+        if (!userConfig->set(key, value))
+            return false;
         action->reboot = true;
     }
     else
@@ -242,10 +269,14 @@ bool helperWiFiPower(const std::string &key, const char *value, configSetting *a
 bool helperWiFiPhyMode(const std::string &key, const char *value, configSetting *action)
 {
     // Only reboot if value has changed
-    if (std::get<int>(action->value) != std::stoi(value))
+    int parsed;
+    if (!parseConfigInt(value, parsed))
+        return false;
+    if (std::get<int>(action->value) != parsed)
     {
         ESP_LOGI(TAG, "Setting WiFi mode to: %s", value);
-        userConfig->set(key, value);
+        if (!userConfig->set(key, value))
+            return false;
         action->reboot = true;
     }
     else
@@ -259,7 +290,8 @@ bool helperWiFiPhyMode(const std::string &key, const char *value, configSetting 
 bool helperGDOSecurityType(const std::string &key, const char *value, configSetting *action)
 {
     // Call fn to reset door
-    userConfig->set(key, value);
+    if (!userConfig->set(key, value))
+        return false;
 #ifdef ESP8266
     action->reboot = true;
 #else
@@ -271,7 +303,8 @@ bool helperGDOSecurityType(const std::string &key, const char *value, configSett
 bool helperLEDidle(const std::string &key, const char *value, configSetting *action)
 {
     // call fn to set LED object
-    userConfig->set(key, value);
+    if (!userConfig->set(key, value))
+        return false;
     led.setIdleState(userConfig->getLEDidle());
     led.idle();
     return true;
@@ -279,11 +312,15 @@ bool helperLEDidle(const std::string &key, const char *value, configSetting *act
 
 bool helperMotionTriggers(const std::string &key, const char *value, configSetting *action)
 {
-    uint8_t triggers = (uint8_t)std::stoi(value);
+    int parsed;
+    if (!parseConfigInt(value, parsed) || parsed < 0 || parsed > UINT8_MAX)
+        return false;
+    uint8_t triggers = static_cast<uint8_t>(parsed);
     // Only reboot if need for motion sensor accessory changes...
     // action->reboot = (((triggers == 0) && (motionTriggers.asInt != 0)) || ((triggers != 0) && (motionTriggers.asInt == 0)));
     motionTriggers.asInt = triggers;
-    userConfig->set(cfg_motionTriggers, motionTriggers.asInt);
+    if (!userConfig->set(cfg_motionTriggers, motionTriggers.asInt))
+        return false;
     // enable HomeKit motion service (in case not already done);
 #ifndef ESP8266 // TODO - make work for ESP8266
     if (triggers)
@@ -322,7 +359,8 @@ bool helperNTPServer(const std::string &key, const char *value, configSetting *a
         ESP_LOGW(TAG, "Invalid NTP server value, defaulting to pool.ntp.org");
         value = "pool.ntp.org";
     }
-    userConfig->set(key, value);
+    if (!userConfig->set(key, value))
+        return false;
 
     // Re-apply the current timezone with the new NTP server if NTP is enabled
     if (userConfig->getEnableNTP())
@@ -357,7 +395,8 @@ bool helperTimeZone(const std::string &key, const char *value, configSetting *ac
     }
     else
     {
-        userConfig->set(key, value);
+        if (!userConfig->set(key, value))
+            return false;
         applyTimezoneWithNTP(userConfig->getNTPServer());
         ESP_LOGI(TAG, "Set timezone to %s at local time: %s", value, timeString());
     }
@@ -388,7 +427,8 @@ const char *userSettings::getTimeZone()
 
 bool helperSyslogEn(const std::string &key, const char *value, configSetting *action)
 {
-    userConfig->set(key, value);
+    if (!userConfig->set(key, value))
+        return false;
     // these globals are set to optimize log message handling...
     strlcpy(syslogIP, userConfig->getSyslogIP(), sizeof(syslogIP));
     syslogPort = userConfig->getSyslogPort();
@@ -399,21 +439,24 @@ bool helperSyslogEn(const std::string &key, const char *value, configSetting *ac
 
 bool helperSyslogFacility(const std::string &key, const char *value, configSetting *action)
 {
-    userConfig->set(key, value);
+    if (!userConfig->set(key, value))
+        return false;
     syslogFacility = userConfig->getSyslogFacility();
     return true;
 }
 
 bool helperSyslogPort(const std::string &key, const char *value, configSetting *action)
 {
-    userConfig->set(key, value);
+    if (!userConfig->set(key, value))
+        return false;
     syslogPort = userConfig->getSyslogPort();
     return true;
 }
 
 bool helperLogLevel(const std::string &key, const char *value, configSetting *action)
 {
-    userConfig->set(key, value);
+    if (!userConfig->set(key, value))
+        return false;
 #ifdef ESP32
     esp_log_level_set("*", (esp_log_level_t)userConfig->getLogLevel());
 #else
@@ -424,11 +467,15 @@ bool helperLogLevel(const std::string &key, const char *value, configSetting *ac
 
 bool helperBuiltInTTC(const std::string &key, const char *value, configSetting *action)
 {
-    userConfig->set(key, value);
+    int seconds;
+    if (!parseConfigInt(value, seconds) || seconds < 0 || seconds > UINT16_MAX)
+        return false;
+    if (!userConfig->set(key, seconds))
+        return false;
     garage_door.builtInTTC = userConfig->getBuiltInTTC();
 #ifdef USE_GDOLIB
     // Built-in TTC lives in the opener and only exists on Sec+ 2.0
-    if (doorControlType == 2)
+    if (doorControlType == DOOR_CONTROL_SEC_PLUS_V2)
     {
         if (!userConfig->getBuiltInTTC())
         {
@@ -463,43 +510,51 @@ bool helperBuiltInTTC(const std::string &key, const char *value, configSetting *
 #ifdef RATGDO32_DISCO
 bool helperVehicleThreshold(const std::string &key, const char *value, configSetting *action)
 {
-    userConfig->set(key, value);
-    // set globals so takes effect immediately
-    vehicleThresholdDistance = (uint32_t)std::stoi(value) * 10; // convert centimeters to millimeters
+    int parsed;
+    if (!parseConfigInt(value, parsed) || parsed < 0 || static_cast<uint32_t>(parsed) > UINT32_MAX / 10)
+        return false;
+    if (!userConfig->set(key, parsed))
+        return false;
+    vehicleThresholdDistance = static_cast<uint32_t>(parsed) * 10; // convert centimeters to millimeters
     return true;
 }
 
 bool helperVehicleHomeKit(const std::string &key, const char *value, configSetting *action)
 {
-    userConfig->set(key, value);
+    if (!userConfig->set(key, value))
+        return false;
     enable_service_homekit_vehicle(userConfig->getVehicleHomeKit());
     return true;
 }
 
 bool helperVehicleOccupancyHomeKit(const std::string &key, const char *value, configSetting *action)
 {
-    userConfig->set(key, value);
+    if (!userConfig->set(key, value))
+        return false;
     enable_service_homekit_vehicle(userConfig->getVehicleHomeKit());
     return true;
 }
 
 bool helperVehicleArrivingHomeKit(const std::string &key, const char *value, configSetting *action)
 {
-    userConfig->set(key, value);
+    if (!userConfig->set(key, value))
+        return false;
     enable_service_homekit_vehicle(userConfig->getVehicleHomeKit());
     return true;
 }
 
 bool helperVehicleDepartingHomeKit(const std::string &key, const char *value, configSetting *action)
 {
-    userConfig->set(key, value);
+    if (!userConfig->set(key, value))
+        return false;
     enable_service_homekit_vehicle(userConfig->getVehicleHomeKit());
     return true;
 }
 
 bool helperLaser(const std::string &key, const char *value, configSetting *action)
 {
-    userConfig->set(key, value);
+    if (!userConfig->set(key, value))
+        return false;
     enable_service_homekit_laser(userConfig->getLaserEnabled() && userConfig->getLaserHomeKit());
     return true;
 }
@@ -508,14 +563,16 @@ bool helperLaser(const std::string &key, const char *value, configSetting *actio
 #ifdef ESP32
 bool helperOccupancyDuration(const std::string &key, const char *value, configSetting *action)
 {
-    userConfig->set(key, value);
+    if (!userConfig->set(key, value))
+        return false;
     enable_service_homekit_room_occupancy(userConfig->getOccupancyDuration() > 0);
     return true;
 }
 
 bool helperHomeSpanCLI(const std::string &key, const char *value, configSetting *action)
 {
-    userConfig->set(key, value);
+    if (!userConfig->set(key, value))
+        return false;
     if (userConfig->getEnableHomeSpanCLI())
         disable_improv();
     else
@@ -529,14 +586,16 @@ extern bool enable_service_homekit_motion_sensor(bool enable);
 
 bool helperLightHomeKit(const std::string &key, const char *value, configSetting *action)
 {
-    userConfig->set(key, value);
+    if (!userConfig->set(key, value))
+        return false;
     enable_service_homekit_light(userConfig->getLightHomeKit());
     return true;
 }
 
 bool helperMotionHomeKit(const std::string &key, const char *value, configSetting *action)
 {
-    userConfig->set(key, value);
+    if (!userConfig->set(key, value))
+        return false;
     enable_service_homekit_motion_sensor(userConfig->getMotionHomeKit());
     return true;
 }
@@ -904,6 +963,8 @@ bool userSettings::set(const std::string &key, const int value)
 
 bool userSettings::set(const std::string &key, const char *value)
 {
+    if (!value)
+        return false;
     bool rc = false;
     TAKE_MUTEX();
     configSetting *setting = getDetail(key);
@@ -924,7 +985,17 @@ bool userSettings::set(const std::string &key, const char *value)
         }
         else if (std::holds_alternative<bool>(setting->value))
         {
-            bool newValue = (!strcmp(value, "true")) || (atoi(value) != 0);
+            int parsed;
+            if (!strcmp(value, "true"))
+                parsed = 1;
+            else if (!strcmp(value, "false"))
+                parsed = 0;
+            else if (!parseConfigInt(value, parsed))
+            {
+                GIVE_MUTEX();
+                return false;
+            }
+            bool newValue = parsed != 0;
             dirty = dirty || (std::get<bool>(setting->value) != newValue);
             setting->value = newValue;
             // ESP_LOGD(TAG, "Set: %20s = %s", key.c_str(), std::get<bool>(setting->value) ? "true" : "false");
@@ -935,12 +1006,17 @@ bool userSettings::set(const std::string &key, const char *value)
         }
         else if (std::holds_alternative<int>(setting->value))
         {
-            int newValue = atoi(value);
+            int newValue;
+            if (!parseConfigInt(value, newValue))
+            {
+                GIVE_MUTEX();
+                return false;
+            }
             dirty = dirty || (std::get<int>(setting->value) != newValue);
             setting->value = newValue;
             // ESP_LOGD(TAG, "Set: %20s = %d", key.c_str(), std::get<int>(setting->value));
 #ifndef ESP8266
-            nvRam->write(key, atoi(value));
+            nvRam->write(key, newValue);
 #endif
             rc = true;
         }
