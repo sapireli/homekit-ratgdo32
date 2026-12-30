@@ -4,6 +4,16 @@
 
 All notable changes to `homekit-ratgdo32` will be documented in this file. This project tries to adhere to [Semantic Versioning](http://semver.org/).
 
+## v1.5.2 (unreleased)
+
+* Limit ESP32 Wi-Fi to 16 dynamic receive buffers during packet bursts. Smaller limits are preserved. Thanks to edrikk for [#266](https://github.com/ratgdo/homekit-ratgdo32/pull/266).
+* Reduce the ESP32 log buffer to 12 KiB and skip network logging when the largest available block drops to 16 KiB or less. The status page reports the minimum free stack for the main loop and HomeSpan. HomeSpan retains its 16 KiB allocation.
+* Reject unsupported web authentication methods. With Require Password enabled, select **Protect sensitive status values** to hide door, vehicle and sensor readings from anonymous browsers. The device also removes private door and vehicle records from mDNS.
+* Use the GRGDO1 manufacturer and model in HomeKit. Fix numeric version comparisons, long uptime display, invalid timezone handling and JSON change detection.
+* Improve obstruction sensing and encoder timing on slow doors. Dry-contact encoders now report end positions and stops directly and filter short movements at travel limits.
+* Include the seven changes since the v1.5.1 tag, including Rev1 serial console recovery and AHT20 readings when the DHT22 pin is unassigned.
+* Update Improv-WiFi to 1.2.7 and OneButton to 2.6.2.
+
 ## v1.5.1 (unreleased)
 
 * Security+ 2.0 commands that the door doesn't answer within a second are cleared instead of blocking later ones (upstream ratgdo/homekit-ratgdo32 #241).
