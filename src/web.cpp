@@ -647,7 +647,9 @@ void web_loop()
     // Conditional macros, only add if value has changed
     JSON_ADD_BOOL_C(status_paired, homekit_is_paired(), last_reported_paired);
 #ifdef USE_GDOLIB
-    JSON_ADD_INT_C(status_gdoDetectedType, doorControlType, last_reported_doorControlType);
+    const uint32_t detectedType = doorControlType;
+    const bool detectedSecPlus2 = detectedType == DOOR_CONTROL_SEC_PLUS_V2 && detectedType != last_reported_doorControlType;
+    JSON_ADD_INT_C(status_gdoDetectedType, detectedType, last_reported_doorControlType);
 #endif
 
     JSON_ADD_STR_C(status_garageDoorState, DOOR_STATE(garage_door.current_state), garage_door.current_state, last_reported_garage_door.current_state);
@@ -657,7 +659,26 @@ void web_loop()
     JSON_ADD_BOOL_C(status_garageObstructed, garage_door.obstructed, last_reported_garage_door.obstructed);
     JSON_ADD_BOOL_C(status_pinBasedObst, garage_door.pinModeObstructionSensor, last_reported_garage_door.pinModeObstructionSensor);
     JSON_ADD_BOOL_C(status_garageSec1Emulated, garage_door.wallPanelEmulated, last_reported_garage_door.wallPanelEmulated);
+#ifdef USE_GDOLIB
+    // Auto detection may finish after the first status request. Include zero
+    // and false values so the UI can initialize the Sec+ 2.0 controls.
+    if (detectedSecPlus2)
+    {
+        JSON_ADD_INT(status_batteryState, garage_door.batteryState);
+        last_reported_garage_door.batteryState = garage_door.batteryState;
+        JSON_ADD_INT(status_openingsCount, garage_door.openingsCount);
+        last_reported_garage_door.openingsCount = garage_door.openingsCount;
+        JSON_ADD_INT(cfg_builtInTTC, garage_door.builtInTTC);
+        last_reported_garage_door.builtInTTC = garage_door.builtInTTC;
+        JSON_ADD_INT(status_builtInTTCremaining, garage_door.builtInTTCremaining);
+        last_reported_garage_door.builtInTTCremaining = garage_door.builtInTTCremaining;
+        JSON_ADD_BOOL(status_builtInTTChold, garage_door.builtInTTChold);
+        last_reported_garage_door.builtInTTChold = garage_door.builtInTTChold;
+    }
+    else if (detectedType == DOOR_CONTROL_SEC_PLUS_V2)
+#else
     if (doorControlType == DOOR_CONTROL_SEC_PLUS_V2)
+#endif
     {
         JSON_ADD_INT_C(status_batteryState, garage_door.batteryState, last_reported_garage_door.batteryState);
         JSON_ADD_INT_C(status_openingsCount, garage_door.openingsCount, last_reported_garage_door.openingsCount);
@@ -1120,17 +1141,18 @@ void build_status_json(char *json)
     JSON_ADD_INT(cfg_dcDebounceDuration, userConfig->getDCDebounceDuration());
     if (includeSensitive)
         JSON_ADD_STR(status_qrPayload, qrPayload);
+    // Keep settings available while GDOLIB is still resolving the protocol.
+    JSON_ADD_INT(cfg_builtInTTC, includeSensitive ? userConfig->getBuiltInTTC() : 0);
+    JSON_ADD_BOOL(cfg_useToggle, includeSensitive && userConfig->getUseToggle());
     if (doorControlType == DOOR_CONTROL_SEC_PLUS_V2)
     {
         JSON_ADD_INT(status_batteryState, garage_door.batteryState);
         JSON_ADD_INT(status_openingsCount, includeSensitive ? garage_door.openingsCount : 0);
-        JSON_ADD_INT(cfg_builtInTTC, userConfig->getBuiltInTTC());
         JSON_ADD_INT(status_builtInTTCremaining, includeSensitive ? garage_door.builtInTTCremaining : 0);
         if (includeSensitive)
         {
             JSON_ADD_BOOL(status_builtInTTChold, garage_door.builtInTTChold);
         }
-        JSON_ADD_BOOL(cfg_useToggle, userConfig->getUseToggle());
 #ifndef USE_GDOLIB
         JSON_ADD_STR(status_gdoFirmware, gdoFirmwareVersion);
 #endif // USE_GDOLIB
@@ -1273,6 +1295,8 @@ void add_dynamic_mdns()
             removeTxt(status_garageMotion);
             removeTxt(status_garageObstructed);
             removeTxt(status_openingsCount);
+            removeTxt(status_openDuration);
+            removeTxt(status_closeDuration);
             removeTxt(cfg_doorUpdateAt);
             removeTxt(cfg_doorOpenAt);
             removeTxt(cfg_doorCloseAt);
@@ -1297,6 +1321,8 @@ void add_dynamic_mdns()
         addTxt(status_garageLightOn, garage_door.light ? "true" : "false");
         addTxt(status_garageMotion, garage_door.motion ? "true" : "false");
         addTxt(status_garageObstructed, garage_door.obstructed ? "true" : "false");
+        addTxt(status_openDuration, std::to_string(garage_door.openDuration).c_str());
+        addTxt(status_closeDuration, std::to_string(garage_door.closeDuration).c_str());
         if (doorControlType == DOOR_CONTROL_SEC_PLUS_V2)
         {
             addTxt(status_openingsCount, std::to_string(garage_door.openingsCount).c_str());
@@ -1319,8 +1345,7 @@ void add_dynamic_mdns()
 #endif // USE_GDOLIB
     }
     addTxt(cfg_TTCseconds, std::to_string(userConfig->getTTCseconds()).c_str());
-    addTxt(status_openDuration, std::to_string(garage_door.openDuration).c_str());
-    addTxt(status_closeDuration, std::to_string(garage_door.closeDuration).c_str());
+
     addTxt(cfg_passwordRequired, userConfig->getPasswordRequired() ? "true" : "false");
     if (enableNTP && (bool)clockSet)
     {
