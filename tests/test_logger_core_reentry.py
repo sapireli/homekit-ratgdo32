@@ -48,7 +48,9 @@ static char lineBuffer[LINE_BUFFER_SIZE];
 struct Ring { size_t head=0; bool wrapped=false; char buffer[4096]={}; };
 static Ring ring;
 static Ring *msgBuffer=&ring;
+using _millis_t = uint64_t;
 static uint64_t logAppendBytes=0;
+struct { uint32_t largest = 65536; uint32_t getMaxAllocHeap() { return largest; } } ESP;
 static const char *toHHMMSSmmm(uint32_t) { return "00:00:00.001"; }
 constexpr int LOG_MESSAGE=1;
 static std::mutex coreMutex;
@@ -129,6 +131,12 @@ int main() {
     const unsigned beforeSSE=sseWrites, beforeSyslog=syslogWrites;
     recurse=true; emit("prefix () recurse\n");
     assert(sseWrites==beforeSSE+1 && syslogWrites==beforeSyslog+1);
+
+    ESP.largest = 16384;
+    const auto oldHead = ring.head;
+    emit("prefix () low heap\n");
+    assert(ring.head != oldHead && sseWrites == beforeSSE+1 && syslogWrites == beforeSyslog+1);
+    ESP.largest = 65536;
 
     // Ordinary hook startup and initialized logger delivery remain intact.
     Serial.ready=false;

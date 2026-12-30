@@ -299,7 +299,9 @@ void LOG::logToBuffer(const char *fmt, va_list args)
 #endif
 
     static bool inFn = false;
-    if (!inFn && !coreLocked)
+    // Network logging allocates TCP/UDP buffers. Keep serial and ring logging
+    // available even when there is too little contiguous heap for the network.
+    if (!inFn && !coreLocked && ESP.getMaxAllocHeap() > 16 * 1024)
     {
         // Control recursion... make sure we don't get into a loop if any
         // of the functions we use here log a message.  This is known to happen
