@@ -321,6 +321,8 @@ void light_state_set(const homekit_value_t value)
  * the change is required in both implementations.
  */
 
+TaskHandle_t homespanTask = nullptr;
+
 // Declare the HomeKit accessories
 static DEV_GarageDoor *door;
 static DEV_Light *light;
@@ -934,6 +936,7 @@ void setup_homekit()
     // Auto poll starts up a new FreeRTOS task to do the HomeKit comms
     // so no need to handle in our Arduino loop.
     homeSpan.autoPoll((1024 * 16), 1, 0);
+    homespanTask = homeSpan.getAutoPollTask();
     homekit_setup_done = true;
 }
 
