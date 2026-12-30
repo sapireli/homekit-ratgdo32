@@ -32,6 +32,7 @@ class CrashLogLockTest(unittest.TestCase):
 
 
 HARNESS = r'''
+#define CONFIG_IDF_TARGET_ARCH_XTENSA 1
 #include <cassert>
 #include <cstdarg>
 #include <cstdint>
