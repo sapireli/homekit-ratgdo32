@@ -63,7 +63,7 @@ void light_state_set(const homekit_value_t value);
 static bool rebooting = false;
 static bool isPaired = false;
 TaskHandle_t homespanTask = nullptr;
-const uint32_t HOMESPAN_STACK_SIZE = (1024 * 12);
+const uint32_t HOMESPAN_STACK_SIZE = (1024 * 16);
 
 #endif // ESP8266
 
