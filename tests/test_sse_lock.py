@@ -116,6 +116,7 @@ int main() {
 
     // Status waits for the lock. A log line only tries, and is skipped while
     // another task holds it.
+    s.authorized = true;
     s.logViewer = true;
     SSEBroadcastState("{}", RATGDO_STATUS); assert(events == 1 && lastWait == portMAX_DELAY);
     SSEBroadcastState("line", LOG_MESSAGE); assert(events == 2 && lastWait == 0);
@@ -128,11 +129,13 @@ int main() {
     auto &guest = subscription[3];
     guest.SSEconnected = true;
     guest.client = s.client;
-    s.authorized = true;
     protectSensitive = true;
     SSEBroadcastState("{}", RATGDO_STATUS);
     assert(events == 3);
     guest.SSEconnected = false;
+    s.authorized = false;
+    SSEBroadcastState("{}", RATGDO_STATUS);
+    assert(events == 3);
 
     // A stream request for another id, or an empty one, never takes a slot's client.
     server.a0 = "other"; server.c.id = 9;

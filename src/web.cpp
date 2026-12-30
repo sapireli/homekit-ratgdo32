@@ -141,7 +141,7 @@ constexpr const HandlerPair *find_builtInHandler(std::string_view target_uri)
     return nullptr;
 }
 
-// Message returned for protected status fields when not authentication and it is required.
+// Placeholder for private text fields in an anonymous status response.
 constexpr const char authRequired[] = "Auth required";
 bool protectSensitive = false;
 
@@ -1397,7 +1397,7 @@ void handle_status()
     build_status_json(json);
     build_time = (uint32_t)(_millis() - startTime);
 
-    last_reported_garage_door = garage_door;
+    // A status request must not consume a pending change for another browser.
     server.sendHeader(F("Cache-Control"), F("no-cache, no-store"));
     server.send_P(200, type_json, json);
     response_time = _millis() - startTime;
@@ -1673,7 +1673,8 @@ void handle_setgdo()
     for (int i = 0; i < server.args(); i++)
     {
         std::string key(server.argName(i).c_str());
-        if (key == "credentials" || key == cfg_passwordRequired || key == cfg_protectSensitive)
+        if (key == "credentials" || key == cfg_wwwCredentials || key == cfg_wwwUsername ||
+            key == cfg_passwordRequired || key == cfg_protectSensitive)
             resetStreams = true;
         std::string value(server.arg(i).c_str());
         configSetting *setting;
@@ -1692,7 +1693,7 @@ void handle_setgdo()
         }
         else if (nullptr != (setting = userConfig->getDetail(key)))
         {
-            ESP_LOGI(TAG, "Set configuration for Key: %s, Value: %s", key.c_str(), value.c_str());
+            ESP_LOGI(TAG, "Set configuration for key: %s", key.c_str());
             if (setting->fn)
             {
                 // Value will be set within called function
@@ -1709,7 +1710,7 @@ void handle_setgdo()
         }
         else
         {
-            ESP_LOGW(TAG, "Invalid Key: %s, Value: %s (F)", key.c_str(), value.c_str());
+            ESP_LOGW(TAG, "Invalid configuration key: %s", key.c_str());
             error = true;
         }
         YIELD(); // Yield while looping over all received settings, just-in-case!
@@ -1719,6 +1720,7 @@ void handle_setgdo()
 
     if (resetStreams)
     {
+        firmwareUpdateSub = nullptr;
         protectSensitive = userConfig->getPasswordRequired() && userConfig->getProtectSensitive();
         // A change of credentials or policy invalidates previously granted access.
         {
@@ -1769,6 +1771,7 @@ void removeSSEsubscription(SSESubscription *s)
     ESP_LOGD(TAG, "Remove SSE subscription. Total subscribed: %d", subscriptionCount);
     s->client.stop();
     s->authorized = false;
+    s->logViewer = false;
     s->clientIP = INADDR_NONE;
     s->clientUUID.clear();
     s->SSEconnected = false;
@@ -2041,7 +2044,7 @@ void handle_subscribe()
     subscription[channel].SSEfailCount = 0;
     subscription[channel].clientUUID = server.arg(id);
     subscription[channel].logViewer = logViewer;
-    subscription[channel].authorized = logViewer || isAuthenticated();
+    subscription[channel].authorized = logViewer || (protectSensitive && isAuthenticated());
     subscription[channel].heartbeatInterval = heartbeatInterval;
 
     SSEurl += std::to_string(channel);
@@ -2145,7 +2148,7 @@ void SSEBroadcastState(const char *data, BroadcastType type)
             {
                 if (type == LOG_MESSAGE)
                 {
-                    if (subscription[i].logViewer)
+                    if (subscription[i].logViewer && subscription[i].authorized)
                         sendSSEEvent(subscription[i].client, "logger", data, true);
                 }
                 else if (type == RATGDO_STATUS && (!protectSensitive || subscription[i].authorized))
