@@ -289,10 +289,8 @@ extern GarageDoor last_reported_garage_door;
 #ifdef ESP8266
 #define STATUS_JSON_BUFFER_SIZE (256 * 8)
 #else
-#define STATUS_JSON_BUFFER_SIZE (256 * 10)
+#define STATUS_JSON_BUFFER_SIZE (256 * 12)
 #endif
-#define LOOP_JSON_BUFFER_SIZE 512
 extern char *status_json;
-extern char *loop_json;
 
 constexpr uint32_t DOOR_CONTROL_SEC_PLUS_V2 = 2;
