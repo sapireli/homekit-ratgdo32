@@ -924,6 +924,11 @@ function setElementsFromStatus(status) {
                 break;
 
             case "includeSensitive":
+                if (!value) {
+                    document.getElementById("dht22Row").style.display = "none";
+                    delete serverStatus.dht22Temp;
+                    delete serverStatus.dht22Hum;
+                }
                 document.getElementById("lightButton").disabled = !value;
                 document.getElementById("doorButton").disabled = !value;
                 document.getElementById("lockButton").disabled = !value;
@@ -973,7 +978,7 @@ async function checkStatus() {
     }
 
     Promise.allSettled([
-        fetch("status.json", { method: "GET", headers: { 'X-API-Key': passwordHash } })
+        fetch("status.json", { method: "GET", headers: passwordHash ? { 'X-API-Key': passwordHash } : {} })
             .then((response) => {
                 if (!response.ok || response.status !== 200) {
                     throw new Error(`HTTP error: ${response.status}`);
@@ -1003,7 +1008,7 @@ async function checkStatus() {
 
         checkCondition((!evtSource || evtSource.readyState == 2))
             .then((text) => {
-                fetch("rest/events/subscribe?id=" + clientUUID, { method: "GET", headers: { 'X-API-Key': passwordHash } })
+                fetch("rest/events/subscribe?id=" + clientUUID, { method: "GET", headers: passwordHash ? { 'X-API-Key': passwordHash } : {} })
                     .then((response) => {
                         if (!response.ok || response.status !== 200) {
                             throw new Error(`HTTP error: ${response.status}`);

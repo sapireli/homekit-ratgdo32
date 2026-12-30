@@ -1049,7 +1049,7 @@ void handle_everything()
 void build_status_json(char *json)
 {
     // Build the JSON string
-    bool includeSensitive = !protectSensitive || isAuthenticated();
+    const bool includeSensitive = !protectSensitive || isAuthenticated();
     _millis_t upTime = _millis();
 
     JSON_START(json);
@@ -1070,7 +1070,6 @@ void build_status_json(char *json)
     JSON_ADD_STR(cfg_subnetMask, userConfig->getSubnetMask());
     JSON_ADD_STR(cfg_gatewayIP, userConfig->getGatewayIP());
     JSON_ADD_STR(cfg_nameserverIP, userConfig->getNameserverIP());
-    new_ipv4_address = false;
     JSON_ADD_STR(status_macAddress, includeSensitive ? WiFi.macAddress().c_str() : authRequired);
     JSON_ADD_STR(status_wifiSSID, includeSensitive ? WiFi.SSID().c_str() : authRequired);
     JSON_ADD_STR(status_wifiRSSI, (std::to_string(WiFi.RSSI()) + " dBm, Channel " + std::to_string(WiFi.channel())).c_str());
@@ -1101,7 +1100,7 @@ void build_status_json(char *json)
     JSON_ADD_INT(status_crashCount, abs(crashCount));
     JSON_ADD_BOOL(cfg_staticIP, userConfig->getStaticIP());
     JSON_ADD_BOOL(cfg_syslogEn, userConfig->getSyslogEn());
-    JSON_ADD_STR(cfg_syslogIP, includeSensitive ? userConfig->getSyslogIP() : authRequired);
+    JSON_ADD_STR(cfg_syslogIP, includeSensitive ? userConfig->getSyslogIP() : "0.0.0.0");
     JSON_ADD_INT(cfg_syslogPort, userConfig->getSyslogPort());
     JSON_ADD_INT(cfg_syslogFacility, userConfig->getSyslogFacility());
     JSON_ADD_INT(cfg_logLevel, userConfig->getLogLevel());
@@ -1160,7 +1159,7 @@ void build_status_json(char *json)
         JSON_ADD_STR(status_gdoFirmware, gdoFirmwareVersion);
 #endif // USE_GDOLIB
     }
-    if (garage_door.openDuration)
+    if (includeSensitive && garage_door.openDuration)
     {
         JSON_ADD_INT(status_openDuration, garage_door.openDuration);
         snprintf_P(writeBuffer, sizeof(writeBuffer), PSTR("{ \"max\": %d, \"count\": %d, \"duration\": [ %d, %d, %d, %d, %d, %d ] }"),
@@ -1168,7 +1167,7 @@ void build_status_json(char *json)
                    OPEN_HISTORY(1), OPEN_HISTORY(2), OPEN_HISTORY(3), OPEN_HISTORY(4), OPEN_HISTORY(5), OPEN_HISTORY(6));
         JSON_ADD_RAW(status_openHistory, writeBuffer);
     }
-    if (garage_door.closeDuration)
+    if (includeSensitive && garage_door.closeDuration)
     {
         JSON_ADD_INT(status_closeDuration, garage_door.closeDuration);
         snprintf_P(writeBuffer, sizeof(writeBuffer), PSTR("{ \"max\": %d, \"count\": %d, \"duration\": [ %d, %d, %d, %d, %d, %d ] }"),
@@ -1192,8 +1191,7 @@ void build_status_json(char *json)
     }
     JSON_ADD_INT(cfg_occupancyDuration, userConfig->getOccupancyDuration());
     JSON_ADD_BOOL(cfg_enableIPv6, userConfig->getEnableIPv6());
-    JSON_ADD_STR(status_ipv6Addresses, ipv6_addresses);
-    new_ipv6_address = false;
+    JSON_ADD_STR(status_ipv6Addresses, includeSensitive ? ipv6_addresses : authRequired);
 #ifdef USE_GDOLIB
     JSON_ADD_BOOL(cfg_useSWserial, userConfig->getUseSWserial());
 #endif
@@ -1720,7 +1718,6 @@ void handle_setgdo()
 
     if (resetStreams)
     {
-        firmwareUpdateSub = nullptr;
         protectSensitive = userConfig->getPasswordRequired() && userConfig->getProtectSensitive();
         // A change of credentials or policy invalidates previously granted access.
         {
@@ -1767,6 +1764,8 @@ void removeSSEsubscription(SSESubscription *s)
         return; // Already removed
     if (subscriptionCount > 0)
         subscriptionCount--; // Prevent negative count
+    if (firmwareUpdateSub == s)
+        firmwareUpdateSub = nullptr;
     s->heartbeatTimer.detach();
     ESP_LOGD(TAG, "Remove SSE subscription. Total subscribed: %d", subscriptionCount);
     s->client.stop();
@@ -1823,10 +1822,10 @@ void SSEheartbeat(SSESubscription *s)
 #endif
 #ifdef RATGDO32_DISCO
         static int32_t lastVehicleDistance = 0;
-        if (garage_door.has_distance_sensor && (lastVehicleDistance != vehicleDistance))
+        if (includeSensitive && garage_door.has_distance_sensor && (lastVehicleDistance != vehicleDistance))
         {
             lastVehicleDistance = vehicleDistance;
-            JSON_ADD_INT(status_vehicleDist, includeSensitive ? (uint32_t)vehicleDistance : 0);
+            JSON_ADD_INT(status_vehicleDist, (uint32_t)vehicleDistance);
         }
 #endif
         if (lastRSSI != WiFi.RSSI())
@@ -2044,6 +2043,7 @@ void handle_subscribe()
     subscription[channel].SSEfailCount = 0;
     subscription[channel].clientUUID = server.arg(id);
     subscription[channel].logViewer = logViewer;
+    // Log subscriptions passed requestAuthenticated() above.
     subscription[channel].authorized = logViewer || (protectSensitive && isAuthenticated());
     subscription[channel].heartbeatInterval = heartbeatInterval;
 

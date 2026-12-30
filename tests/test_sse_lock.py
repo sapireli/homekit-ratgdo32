@@ -96,6 +96,7 @@ static bool web_setup_done = true;
 static bool protectSensitive = false;
 static uint32_t subscriptionCount;
 // STRUCT
+static SSESubscription *firmwareUpdateSub = nullptr;
 // LOCK
 static bool sendSSEEvent(WiFiClient &, const char *, const char *, bool = false) { assert(depth > 0); ++events; return true; }
 static SSESubscription *beat;
@@ -145,7 +146,9 @@ int main() {
 
     // Removing a subscription twice only counts it once.
     subscriptionCount = 2;
+    firmwareUpdateSub = &s;
     removeSSEsubscription(&s); removeSSEsubscription(&s);
+    assert(!firmwareUpdateSub && !s.logViewer && !s.authorized);
     assert(subscriptionCount == 1 && !s.SSEconnected && depth == 0);
 }
 """
