@@ -14,7 +14,9 @@
 #pragma once
 
 // RATGDO project includes
+#ifndef USE_GDOLIB
 #include <OneButton.h>
+#endif
 
 extern void setup_drycontact();
 extern void drycontact_loop();

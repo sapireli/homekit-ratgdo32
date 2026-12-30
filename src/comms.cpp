@@ -28,13 +28,14 @@
 
 #ifdef USE_GDOLIB
 #include "gdo.h"
+#include <atomic>
 #else // USE_GDOLIB
 #include "SoftwareSerial.h"
 #include "Reader.h"
 #include "secplus2.h"
 #include "Packet.h"
-#include "drycontact.h"
 #endif // USE_GDOLIB
+#include "drycontact.h"
 
 #ifdef ESP8266
 #include "cQueue.h"
@@ -151,6 +152,24 @@ static uint32_t TTCiterations = 0;
 static _millis_t TTCendTime = 0;
 static Ticker TTCtimer = Ticker();
 static Ticker callbackDelay = Ticker();
+#ifdef USE_GDOLIB
+// The warning timer stops half a second before dispatch so the light can settle.
+static Ticker delayedClose;
+static std::atomic<bool> togglePending{false};
+static void cancelDelayedClose()
+{
+    togglePending = false;
+    delayedClose.detach();
+    TTCtimer.detach();
+}
+
+static void warnedToggle()
+{
+    if (togglePending.exchange(false) && comms_setup_done && comms_status_done && garage_door.active &&
+        garage_door.current_state == GarageDoorCurrentState::CURR_OPEN)
+        gdo_door_toggle();
+}
+#endif
 static Ticker checkDoorMoving = Ticker();
 static Ticker checkDoorCompleted = Ticker();
 bool TTCwasLightOn = false;
@@ -412,6 +431,8 @@ static void gdo_event_handler(const gdo_status_t *status, gdo_cb_event_t event, 
 
         if (!status->synced)
         {
+            comms_status_done = false;
+            togglePending = false;
             if (++gdo_sync_retry_count <= 1 && gdo_set_rolling_code(status->rolling_code + 100) == ESP_OK)
             {
                 ESP_LOGI(TAG, "Rolling code set to %" PRIu32 ", retrying sync", status->rolling_code + 100);
@@ -455,7 +476,9 @@ static void gdo_event_handler(const gdo_status_t *status, gdo_cb_event_t event, 
     {
         ESP_LOGI(TAG, "GDO event: door: %s, %3d, target: %3d", gdo_door_state_to_string(status->door),
                  status->door_position / 100, (status->door_target >= 0) ? status->door_target / 100 : -1);
-        garage_door.active = true;
+        if (status->door != GDO_DOOR_STATE_OPEN)
+            togglePending = false;
+        garage_door.active = status->door != GDO_DOOR_STATE_UNKNOWN;
         if ((garage_door.current_state != gdo_to_homekit_door_current_state[status->door]) && (status->door != GDO_DOOR_STATE_UNKNOWN))
         {
             notify_homekit_current_door_state_change(gdo_to_homekit_door_current_state[status->door]);
@@ -714,12 +737,6 @@ void setup_comms()
             .dc_discrete_open_pin = GPIO_NUM_0,
             .dc_discrete_close_pin = GPIO_NUM_0,
         };
-        if (userConfig->getDCOpenClose())
-        {
-            // Enable dry-contact (to trigger door open/close)
-            gdo_conf.dc_open_pin = DRY_CONTACT_OPEN_PIN;
-            gdo_conf.dc_close_pin = DRY_CONTACT_CLOSE_PIN;
-        }
         if ((err = gdo_init(&gdo_conf)) != ESP_OK)
         {
             ESP_LOGE(TAG, "gdo_init failed with error: %d", err);
@@ -769,6 +786,7 @@ void setup_comms()
             ESP_LOGE(TAG, "gdo_start failed with error: %d", err);
             return;
         }
+        setup_drycontact();
         gdo_get_status(&gdo_status);
     }
     else
@@ -869,6 +887,9 @@ void shutdown_comms()
 
     comms_setup_done = false;
 #ifdef USE_GDOLIB
+    comms_status_done = false;
+    cancelDelayedClose();
+    drycontact_loop();
     // Shutdown GDO comms
     gdo_deinit();
 #else
@@ -2283,6 +2304,9 @@ void comms_loop()
     if (!comms_setup_done)
         return;
 
+#ifdef USE_GDOLIB
+    drycontact_loop();
+#endif
     _millis_t current_millis = _millis();
 
 #ifdef ESP32
@@ -2695,12 +2719,19 @@ void door_command_open()
 
 GarageDoorCurrentState open_door()
 {
+#ifdef USE_GDOLIB
+    if (TTCtimer.active() || delayedClose.active())
+#else
     if (TTCtimer.active())
+#endif
     {
         // We are in a time-to-close delay timeout.
         // Effect of open is to cancel the timeout (leaving door open)
         ESP_LOGI(TAG, "Door assumed to be open, canceling TTC delay timer");
         TTCtimer.detach();
+#ifdef USE_GDOLIB
+        delayedClose.detach();
+#endif
         // Reset light to state it was at before delay start.
         set_light(TTCwasLightOn);
         // This will force us to send current state to browser, so it reports correct state.
@@ -2774,6 +2805,13 @@ void TTCtimerFn(void (*callback)(), bool light)
         }
 #endif
         // delay so that set_light() can do its thing
+#ifdef USE_GDOLIB
+        if (callback == door_command_close || callback == warnedToggle)
+        {
+            delayedClose.once_ms(TTCinterval * 2, callback);
+            return;
+        }
+#endif
         callbackDelay.once_ms(TTCinterval * 2, [callback]()
                               {
 #ifdef ESP8266
@@ -2811,6 +2849,10 @@ void delayFnCall(uint32_t ms, void (*callback)())
 {
     bool light = userConfig->getTTClight(); // Whether to flash light during delay
 
+#ifdef USE_GDOLIB
+    delayedClose.detach();
+    togglePending = callback == warnedToggle;
+#endif
     TTCtimer.detach();                 // Terminate existing timer if any
     TTCiterations = ms / TTCinterval;  // Number of times to go through loop
     TTCwasLightOn = garage_door.light; // Current state of light
@@ -2855,6 +2897,12 @@ GarageDoorCurrentState close_door(bool bypass_ttc)
         return GarageDoorCurrentState::CURR_STOPPED;
     }
 
+#ifdef USE_GDOLIB
+    if (delayedClose.active() && !bypass_ttc)
+        return GarageDoorCurrentState::CURR_CLOSING;
+    if (bypass_ttc)
+        delayedClose.detach();
+#endif
     if (bypass_ttc && TTCtimer.active())
     {
         ESP_LOGI(TAG, "Canceling TTC delay timer for hardwired control");
@@ -2922,6 +2970,25 @@ GarageDoorCurrentState toggle_door(bool bypass_ttc)
     }
 
     door_command(DoorAction::Toggle);
+    return garage_door.current_state;
+}
+#else
+GarageDoorCurrentState toggle_door(bool bypass_ttc)
+{
+    if (TTCtimer.active() || delayedClose.active())
+    {
+        cancelDelayedClose();
+        set_light(TTCwasLightOn);
+        if (!bypass_ttc)
+            return garage_door.current_state;
+    }
+    if (!bypass_ttc && garage_door.current_state == GarageDoorCurrentState::CURR_OPEN &&
+        userConfig->getTTCseconds())
+    {
+        delayFnCall(userConfig->getTTCseconds() * 1000, warnedToggle);
+        return GarageDoorCurrentState::CURR_CLOSING;
+    }
+    gdo_door_toggle();
     return garage_door.current_state;
 }
 #endif

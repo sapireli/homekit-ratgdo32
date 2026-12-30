@@ -12,7 +12,98 @@
  *
  */
 
-#if defined(ESP8266) || !defined(USE_GDOLIB)
+#ifdef USE_GDOLIB
+#include "ratgdo.h"
+#include "config.h"
+#include "comms.h"
+#include "drycontact.h"
+#include "gdo.h"
+
+namespace
+{
+    // Treat the door inputs as one switch. A partial release of a chord
+    // must never issue another command, even after a long hold or reboot.
+    struct Contact
+    {
+        uint8_t sample = 0;
+        uint32_t changed = 0;
+        bool armed = false;
+
+        uint8_t press(uint8_t pins, uint32_t now, uint32_t debounce)
+        {
+            if (pins != sample)
+            {
+                sample = pins;
+                changed = now;
+            }
+            if (now - changed < debounce)
+                return 0;
+            if (!sample)
+                armed = true;
+            else if (armed)
+            {
+                armed = false;
+                return sample;
+            }
+            return 0;
+        }
+    };
+
+    Contact doorButton, lightButton;
+    bool enabled = false;
+    bool ready = false;
+}
+
+void setup_drycontact()
+{
+    enabled = userConfig->getDCOpenClose();
+    ready = false;
+    if (!enabled)
+        return;
+
+    pinMode(DRY_CONTACT_OPEN_PIN, INPUT_PULLUP);
+    pinMode(DRY_CONTACT_CLOSE_PIN, INPUT_PULLUP);
+    pinMode(DRY_CONTACT_LIGHT_PIN, INPUT_PULLUP);
+}
+
+void drycontact_loop()
+{
+    if (!enabled)
+        return;
+    if (!comms_setup_done || !comms_status_done || !garage_door.active ||
+        (doorControlType != 1 && doorControlType != 2))
+    {
+        ready = false;
+        return;
+    }
+
+    const uint32_t now = millis();
+    if (!ready)
+    {
+        doorButton = lightButton = Contact{};
+        doorButton.changed = lightButton.changed = now;
+        ready = true;
+    }
+    const uint32_t debounce = constrain(userConfig->getDCDebounceDuration(), 50U, 1000U);
+    const uint8_t open = digitalRead(DRY_CONTACT_OPEN_PIN) == LOW;
+    const uint8_t close = digitalRead(DRY_CONTACT_CLOSE_PIN) == LOW;
+    switch (doorButton.press(open | (close << 1), now, debounce))
+    {
+    case 1:
+        open_door();
+        break;
+    case 2:
+        close_door(userConfig->getDCBypassTTC());
+        break;
+    case 3:
+        toggle_door(userConfig->getDCBypassTTC());
+        break;
+    }
+    if (lightButton.press(digitalRead(DRY_CONTACT_LIGHT_PIN) == LOW, now, debounce))
+        gdo_light_toggle();
+}
+
+#else
 // RATGDO project includes
 #include "ratgdo.h"
 #include "config.h"

@@ -130,3 +130,16 @@ test('Sec+ 2.0 wall panel updates do not discard a pending switch to local close
     assert.equal(element('TTClight').checked, false);
     assert.equal(element('localTTCrow').style.display, '');
 });
+
+test('GDOLIB enables button debounce with hardwired inputs', () => {
+    const { context, element } = dashboard();
+    context.serverStatus.gdoAutoAvailable = true;
+    element('dcOpenClose').checked = true;
+    context.toggleHardwiredBypassRow();
+    assert.equal(element('dcDebounceDuration').disabled, false);
+    assert.equal(element('dcBypassTTC').disabled, false);
+    element('dcOpenClose').checked = false;
+    context.toggleHardwiredBypassRow();
+    assert.equal(element('dcDebounceDuration').disabled, true);
+    assert.equal(element('dcBypassTTC').disabled, true);
+});

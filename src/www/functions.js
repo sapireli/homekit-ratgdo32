@@ -167,8 +167,6 @@ function updateProtocolOptions(value) {
     document.getElementById("obstFromStatus").disabled = (value == 3);
     document.getElementById("useToggle").disabled = (effective != 2);
     document.getElementById("lightHomeKit").disabled = (value == 3);
-    document.getElementById("dcDebounceDurationRow").style.opacity = (value == 3) ? 1 : 0.5;
-    document.getElementById("dcDebounceDuration").disabled = (value != 3);
     document.getElementById("motionMotion").disabled = (effective != 2);
     toggleHardwiredBypassRow();
 }
@@ -179,6 +177,9 @@ function toggleHardwiredBypassRow() {
     const checkbox = document.getElementById("dcBypassTTC");
     const enabled = supportsHardwired && hardwiredEnabled;
     checkbox.disabled = !enabled;
+    const debounceEnabled = !supportsHardwired || (serverStatus.gdoAutoAvailable && enabled);
+    document.getElementById("dcDebounceDurationRow").style.opacity = debounceEnabled ? 1 : 0.5;
+    document.getElementById("dcDebounceDuration").disabled = !debounceEnabled;
 }
 
 function toggleProtectSensitive() {
