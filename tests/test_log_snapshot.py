@@ -57,9 +57,6 @@ class LogSnapshotTest(unittest.TestCase):
         bool clockSet=false;
         uint64_t lastRebootAt=0;
         unsigned free_heap=0,min_heap=0;
-        int doorControlType=0;
-        const int DOOR_CONTROL_SEC_PLUS_V2=2;
-        const char*gdoFirmwareVersion="test";
         class Print {
         public:
          std::string data;
