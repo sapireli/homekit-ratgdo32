@@ -23,6 +23,18 @@ var setGDOcmds = {              // setGDO commands that are not sent from server
 var gitUser = "gelidusresearch";         // default git user.
 var gitRepo = "homekit-ratgdo32"; // default git repository.
 
+function selectFirmwareAsset(assets, revision) {
+    const firmware = assets.filter(asset => asset.name.endsWith(".firmware.bin"));
+    if (gitRepo !== "homekit-ratgdo32") {
+        return firmware.find(asset => asset.name.startsWith(gitRepo + "-"));
+    }
+    if (!["rev1", "rev2", "rev3"].includes(revision)) return undefined;
+    // Prefer the exact board even if a legacy generic asset appears first.
+    const exact = firmware.find(asset => asset.name.startsWith(`homekit-grgdo1-${revision}-`));
+    if (exact || revision === "rev3") return exact;
+    return firmware.find(asset => /^homekit-grgdo1-v\d+\./.test(asset.name));
+}
+
 // See... https://github.com/nayarsystems/posix_tz_db
 // This is CSV form of the data, available at this web page.
 const timeZonesURL = "https://raw.githubusercontent.com/nayarsystems/posix_tz_db/refs/heads/master/zones.csv";
@@ -992,37 +1004,14 @@ async function checkVersion(progress = "dotdot1") {
     serverStatus.latestVersion = latest;
     if (latest) {
         console.log("Newest version: " + latest.tag_name);
-        const asset = latest.assets.find((obj) => {
-            if (gitRepo == "homekit-ratgdo32") {
-                // Filter by hardware revision (default to rev2 if not set)
-                const hwRev = serverStatus.hardwareRevision || "rev2";
-                console.log(`Searching for firmware matching hardware revision: ${hwRev}`);
-
-                // Check for firmware with hardware revision in name (new format)
-                const hasRevisionMatch = (obj.content_type === "application/octet-stream") &&
-                       (obj.name.startsWith("homekit-grgdo1") &&
-                        obj.name.includes("firmware") &&
-                        obj.name.includes(hwRev));
-
-                // Fallback: Check for firmware without hardware revision (old format)
-                const hasGenericMatch = (obj.content_type === "application/octet-stream") &&
-                       (obj.name.startsWith("homekit-grgdo1") &&
-                        obj.name.includes("firmware") &&
-                        !obj.name.includes("rev1") &&
-                        !obj.name.includes("rev2"));
-
-                return hasRevisionMatch || hasGenericMatch;
-            } else {
-                return (obj.content_type === "application/octet-stream") && (obj.name.startsWith(gitRepo));
-            }
-        });
+        const asset = selectFirmwareAsset(latest.assets, serverStatus.hardwareRevision || "rev2");
         if (latest?.body) {
             document.getElementById("firmwareDescription").innerHTML = marked.parse(latest.body);
         }
         if (asset?.name) {
             serverStatus.downloadURL = "https://gelidusresearch.github.io/homekit-ratgdo32/firmware/" + asset.name;
             msg = "You have newest release";
-            if (serverStatus.firmwareVersion < latest.tag_name) {
+            if (serverStatus.firmwareVersion?.localeCompare(latest.tag_name, undefined, { numeric: true }) < 0) {
                 // Newest version at GitHub is greater from that installed
                 msg = "Update available  (" + latest.tag_name + ")";
             }
