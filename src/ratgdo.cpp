@@ -23,8 +23,10 @@
 #include <LittleFS.h>
 #else
 #include <esp_core_dump.h>
+#include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <ping/ping_sock.h>
+#include <esp_wifi.h>
 #endif
 
 // RATGDO project includes
@@ -133,6 +135,30 @@ static esp_ping_handle_t ping;
 static void ping_start();
 static void ping_stop();
 #endif
+
+#ifdef ESP32
+
+// Limit the memory used by received WiFi packets. Each dynamic receive buffer is over 2KB, no matter
+// how small the packet, and Arduino hard codes a maximum of 32. On a busy network a burst of packets
+// (e.g. mDNS) could take over 70KB, almost all of our free heap. Arduino has no setting for this, so
+// intercept esp_wifi_init() using the linker --wrap option, see platformio.ini
+const int WIFI_MAX_DYNAMIC_RX_BUFFERS = 16;
+
+extern "C" esp_err_t __real_esp_wifi_init(const wifi_init_config_t *config);
+extern "C" esp_err_t __wrap_esp_wifi_init(const wifi_init_config_t *config)
+{
+    if (!config)
+    {
+        return __real_esp_wifi_init(config);
+    }
+
+    wifi_init_config_t cfg = *config;
+    // zero means no limit
+    if (cfg.dynamic_rx_buf_num == 0 || cfg.dynamic_rx_buf_num > WIFI_MAX_DYNAMIC_RX_BUFFERS)
+        cfg.dynamic_rx_buf_num = WIFI_MAX_DYNAMIC_RX_BUFFERS;
+    return __real_esp_wifi_init(&cfg);
+}
+#endif // ESP32
 
 /****************************************************************************
  * Initialize RATGDO
