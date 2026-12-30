@@ -194,19 +194,18 @@ char *make_rfc952(char *dest, const char *src, int size)
 {
     // Make device name RFC952 compliant (simple, just checking for the basics)
     // RFC952 says max len of 24, [a-z][A-Z][0-9][-.] and no dash or period in last char.
+    if (size <= 0)
+        return dest;
+    const int limit = std::min(24, size - 1);
     int i = 0;
-    while (i <= std::min(24, size - 1) && src[i] != 0)
+    for (; i < limit && src[i]; ++i)
     {
-        dest[i] = (std::isalnum((int)src[i]) || src[i] == '.') ? src[i] : '-';
-        i++;
+        const unsigned char c = src[i];
+        dest[i] = (std::isalnum(c) || c == '.') ? c : '-';
     }
-    // remove dashes and periods from end of name
     while (i > 0 && (dest[i - 1] == '-' || dest[i - 1] == '.'))
-    {
-        dest[--i] = 0;
-    }
-    // null terminate string
-    dest[std::min(i, std::min(24, size - 1))] = 0;
+        --i;
+    dest[i] = '\0';
     return dest;
 }
 
