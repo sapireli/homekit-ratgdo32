@@ -17,6 +17,7 @@
 
 // Arduino includes
 #include <Ticker.h>
+#include <map>
 
 // RATGDO project includes
 #include "ratgdo.h"
@@ -875,8 +876,6 @@ void shutdown_comms()
     {
         sw_serial.end();
     }
-#ifdef ESP32
-#endif
 #endif
 #ifdef ESP32
     // GDOLIB also resets TX during deinit. Keep the relay off until reboot.
