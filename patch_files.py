@@ -10,7 +10,12 @@ Import("env")
 #print(env['PROJECT_PACKAGES_DIR']);
 #print(env['PROJECT_LIBDEPS_DIR']);
 
-if os.name == "nt":
-    pass
-else:
-    os.system("patch -N " + env['PROJECT_PACKAGES_DIR'] + "/framework-arduinoespressif32/libraries/WebServer/src/WebServer.cpp url_not_found_log.patch")
+# Some vendor checkouts carry a local patch to quiet 404 logging.
+# A clean checkout has no patch and must not modify the global WebServer library.
+from pathlib import Path
+import subprocess
+
+patch = Path(env["PROJECT_DIR"]) / "url_not_found_log.patch"
+if os.name != "nt" and patch.is_file():
+    source = Path(env["PROJECT_PACKAGES_DIR"]) / "framework-arduinoespressif32/libraries/WebServer/src/WebServer.cpp"
+    subprocess.run(["patch", "-N", str(source), str(patch)], check=False)
