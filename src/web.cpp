@@ -1934,7 +1934,7 @@ void handle_subscribe()
     }
 
     // find the UUID and whether client wants to receive log messages and setting a heartbeat interval time
-    int id = 0;
+    int id = -1;
     bool logViewer = false;
     int heartbeatIntervalArgIdx = -1;
     for (int i = 0; i < server.args(); i++)
@@ -1946,7 +1946,7 @@ void handle_subscribe()
         else if (server.argName(i).equals("heartbeat"))
             heartbeatIntervalArgIdx = i;
     }
-    if (server.arg(id).isEmpty())
+    if (id < 0 || server.arg(id).isEmpty())
     {
         ESP_LOGE(TAG, "Sending %s, for: %s", response400missing, server.uri().c_str());
         server.send_P(400, type_txt, response400missing);

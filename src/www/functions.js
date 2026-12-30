@@ -1403,7 +1403,7 @@ async function checkAuth(loader = true) {
         await new Promise(r => setTimeout(r, 50));
         if (response.status == 200) {
             auth = true;
-            if (serverStatus?.includeSensitive === false && typeof evtSource !== "undefined") {
+            if (serverStatus?.includeSensitive === false) {
                 evtSource?.close();
                 checkStatus();
             }
@@ -1611,7 +1611,7 @@ async function saveSettings() {
     const gdoSec = (document.getElementById("gdosec1").checked) ? '1'
         : (document.getElementById("gdosec2").checked) ? '2' : '3';
     const pwReq = (document.getElementById("pwreq").checked) ? '1' : '0';
-    const protectSensitive = (document.getElementById("protectSensitive").checked) ? '1' : '0';
+    const protectSensitive = (document.getElementById("pwreq").checked && document.getElementById("protectSensitive").checked) ? '1' : '0';
 
     const motionTriggers = getMotionTriggers();
     let occupancyDuration = Math.max(parseInt(document.getElementById("occupancyDuration").value), 0);
