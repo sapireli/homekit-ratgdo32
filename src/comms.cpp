@@ -876,9 +876,14 @@ void shutdown_comms()
         sw_serial.end();
     }
 #ifdef ESP32
-    gpio_reset_pin(UART_TX_PIN);
-    gpio_reset_pin(UART_RX_PIN);
 #endif
+#endif
+#ifdef ESP32
+    // GDOLIB also resets TX during deinit. Keep the relay off until reboot.
+    gpio_reset_pin(UART_TX_PIN);
+    gpio_pullup_dis(UART_TX_PIN);
+    gpio_pulldown_en(UART_TX_PIN);
+    gpio_reset_pin(UART_RX_PIN);
 #endif
 }
 
