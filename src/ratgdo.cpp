@@ -299,7 +299,10 @@ void setup()
 #endif
     // Probe for an auto-detected I2C temperature/humidity sensor before HomeKit
     // accessories are created, so the service only gets added if one is found.
-    setup_aht20();
+#ifdef USE_AHT20
+    if (userConfig->getDHT22Pin() < 0)
+        setup_aht20();
+#endif
 
     // Finally initialize WiFi and HomeKit
 #ifdef ESP8266
