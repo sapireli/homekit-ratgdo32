@@ -3,7 +3,7 @@
  * https://ratcloud.llc
  * https://github.com/PaulWieland/ratgdo
  *
- * Copyright (c) 2023-25 David A Kerr... https://github.com/dkerr64/
+ * Copyright (c) 2023-26 David A Kerr... https://github.com/dkerr64/
  * All Rights Reserved.
  * Licensed under terms of the GPL-3.0 License.
  *
@@ -19,9 +19,15 @@
 #include <tuple>
 #include <unordered_map>
 #include <time.h>
+#ifndef ESP8266
+#include <atomic>
+#endif
+#include <algorithm>
 
+#ifdef USE_DHT22
 // Third-party sensor libraries
 #include <DHT.h>
+#endif
 
 // ESP system includes
 #include <Ticker.h>
@@ -34,6 +40,9 @@
 #else
 #include "esp_core_dump.h"
 #include <ESPmDNS.h>
+#include <lwip/sockets.h>
+// Preserve Arduino's IPAddress constant rather than lwIP's integer macro.
+#undef INADDR_NONE
 #endif
 
 // RATGDO project includes
@@ -48,13 +57,16 @@
 #include "softAP.h"
 #include "json.h"
 #include "led.h"
-#include "aht20.h"
 #ifdef ESP8266
 #include "wifi_8266.h"
 #endif
 #ifdef RATGDO32_DISCO
 #include "vehicle.h"
 #endif
+#ifdef USE_AHT20
+#include "aht20.h"
+#endif
+
 // built by "build_web_content.py"
 #include "webcontent.h"
 
@@ -77,6 +89,7 @@ void handle_showlog();
 void handle_showrebootlog();
 void handle_crashlog();
 void handle_clearcrashlog();
+void handle_healthcheck();
 #ifdef CRASH_DEBUG
 void handle_forcecrash();
 void handle_crash_oom();
@@ -86,31 +99,50 @@ char *test_str = NULL;
 void handle_update();
 void handle_firmware_upload();
 void SSEHandler(uint32_t channel);
+static void sendSSEHeartbeats();
 void add_static_mdns();
 void add_dynamic_mdns();
 
 // Built in URI handlers
 const char restEvents[] = "/rest/events/";
-const std::unordered_map<std::string, std::pair<const HTTPMethod, void (*)()>> builtInUri = {
-    {"/status.json", {HTTP_GET, handle_status}},
-    {"/reset", {HTTP_POST, handle_reset}},
-    {"/reboot", {HTTP_POST, handle_reboot}},
-    {"/setgdo", {HTTP_POST, handle_setgdo}},
-    {"/logout", {HTTP_GET, handle_logout}},
-    {"/auth", {HTTP_GET, handle_auth}},
-    {"/showlog", {HTTP_GET, handle_showlog}},
-    {"/showrebootlog", {HTTP_GET, handle_showrebootlog}},
-    {"/wifiap", {HTTP_POST, handle_wifiap}},
-    {"/wifinets", {HTTP_GET, handle_wifinets}},
-    {"/setssid", {HTTP_POST, handle_setssid}},
-    {"/rescan", {HTTP_POST, handle_rescan}},
-    {"/crashlog", {HTTP_GET, handle_crashlog}},
-    {"/clearcrashlog", {HTTP_GET, handle_clearcrashlog}},
+using HandlerPair = std::pair<HTTPMethod, void (*)()>;
+using RouteEntry = std::pair<std::string_view, HandlerPair>;
+
+constexpr std::array builtInUri = {
+    RouteEntry{"/status.json", {HTTP_GET, handle_status}},
+    RouteEntry{"/reset", {HTTP_POST, handle_reset}},
+    RouteEntry{"/reboot", {HTTP_POST, handle_reboot}},
+    RouteEntry{"/setgdo", {HTTP_POST, handle_setgdo}},
+    RouteEntry{"/logout", {HTTP_GET, handle_logout}},
+    RouteEntry{"/auth", {HTTP_GET, handle_auth}},
+    RouteEntry{"/showlog", {HTTP_GET, handle_showlog}},
+    RouteEntry{"/showrebootlog", {HTTP_GET, handle_showrebootlog}},
+    RouteEntry{"/wifiap", {HTTP_POST, handle_wifiap}},
+    RouteEntry{"/wifinets", {HTTP_GET, handle_wifinets}},
+    RouteEntry{"/setssid", {HTTP_POST, handle_setssid}},
+    RouteEntry{"/rescan", {HTTP_POST, handle_rescan}},
+    RouteEntry{"/crashlog", {HTTP_GET, handle_crashlog}},
+    RouteEntry{"/clearcrashlog", {HTTP_GET, handle_clearcrashlog}},
+    RouteEntry{"/healthcheck", {HTTP_GET, handle_healthcheck}},
 #ifdef CRASH_DEBUG
-    {"/forcecrash", {HTTP_POST, handle_forcecrash}},
-    {"/crashoom", {HTTP_POST, handle_crash_oom}},
+    RouteEntry{"/forcecrash", {HTTP_POST, handle_forcecrash}},
+    RouteEntry{"/crashoom", {HTTP_POST, handle_crash_oom}},
 #endif
-    {"/rest/events/subscribe", {HTTP_GET, handle_subscribe}}};
+    RouteEntry{"/rest/events/subscribe", {HTTP_GET, handle_subscribe}}};
+
+constexpr const HandlerPair *find_builtInHandler(std::string_view target_uri)
+{
+    for (const auto &entry : builtInUri)
+    {
+        if (entry.first == target_uri)
+            return &entry.second;
+    }
+    return nullptr;
+}
+
+// Placeholder for private text fields in an anonymous status response.
+constexpr const char authRequired[] = "Auth required";
+bool protectSensitive = false;
 
 // Declare web server on HTTP port 80.
 #ifdef ESP8266
@@ -122,12 +154,18 @@ WebServer server(80);
 // Local copy of door status
 GarageDoor last_reported_garage_door;
 bool last_reported_paired = false;
-bool last_reported_assist_laser = false;
+#ifdef USE_GDOLIB
 uint32_t last_reported_doorControlType = 0;
+#endif
+#ifdef RATGDO32_DISCO
+bool last_reported_assist_laser = false;
+#endif
 _millis_t lastDoorUpdateAt;
 _millis_t lastDoorOpenAt;
 _millis_t lastDoorCloseAt;
 GarageDoorCurrentState lastDoorState = (GarageDoorCurrentState)0xff;
+static bool new_ipv4_address = false;
+static bool new_ipv6_address = false;
 
 bool web_setup_done = false;
 
@@ -137,6 +175,30 @@ std::string _updaterError;
 bool _authenticatedUpdate;
 char firmwareMD5[36] = "";
 size_t firmwareSize = 0;
+
+// OTA tears down UART/GDO services. Recover by a clean restart rather than
+// rebuilding drivers/queues from an HTTP callback or remaining offline if the
+// uploader disappears before requesting its normal reboot.
+static bool otaServicesStopped = false;
+static bool otaUploadActive = false;
+static bool otaRecoveryPending = false;
+static _millis_t otaRecoveryStart = 0;
+static uint32_t otaRecoveryDelay = 0;
+static constexpr uint32_t OTA_FAILURE_RESTART_MS = 1000;
+static constexpr uint32_t OTA_STAGED_RESTART_MS = 30000;
+
+static bool recoverStoppedOTAServices()
+{
+    if (!otaRecoveryPending || otaUploadActive)
+        return false;
+    if (_millis() - otaRecoveryStart < otaRecoveryDelay)
+        return false;
+    otaRecoveryPending = false;
+    ESP_LOGW(TAG, "Restarting to restore services stopped for firmware upload");
+    server.stop();
+    sync_and_restart();
+    return true;
+}
 
 // Common HTTP responses
 constexpr char response400missing[] = "400: Bad Request, missing argument\n";
@@ -189,11 +251,18 @@ struct SSESubscription
     uint32_t heartbeatInterval;
     bool SSEconnected;
     int SSEfailCount;
-    int SSEskipCount;
     String clientUUID;
     bool logViewer;
+    bool authorized = false;
+    // Set by heartbeatTimer, sent from the main loop by sendSSEHeartbeats().
+#ifdef ESP8266
+    volatile bool heartbeatDue;
+#else
+    std::atomic<bool> heartbeatDue;
+#endif
 };
 SSESubscription subscription[SSE_MAX_CHANNELS];
+void removeSSEsubscription(SSESubscription *s);
 // During firmware update note which subscribed client is updating
 SSESubscription *firmwareUpdateSub = NULL;
 uint32_t subscriptionCount = 0;
@@ -212,12 +281,40 @@ static uint32_t max_response_time = 0;
 #else
 // ESP32 is multi-core, need to serialize access to JSON buffers
 static SemaphoreHandle_t jsonMutex = NULL;
-#define TAKE_MUTEX() xSemaphoreTake(jsonMutex, portMAX_DELAY)
-#define GIVE_MUTEX() xSemaphoreGive(jsonMutex)
+#define TAKE_MUTEX() \
+    if (jsonMutex)   \
+    xSemaphoreTake(jsonMutex, portMAX_DELAY)
+#define GIVE_MUTEX() \
+    if (jsonMutex)   \
+    xSemaphoreGive(jsonMutex)
 #endif
 
-// mDNS update management... re-announcing every 2 minutes.
-#define MDNS_ANNOUNCE_TIMEOUT (2 * 60 * 1000)
+// Serializes the SSE subscriptions between the main loop and tasks that log.
+// Take it after the JSON mutex. It is recursive, so SSE code can log and that
+// line still reaches the log viewer.
+#ifdef ESP8266
+struct SSELock
+{
+    explicit SSELock(bool = true) {}
+    explicit operator bool() const { return true; }
+};
+#else
+static SemaphoreHandle_t sseMutex = NULL;
+struct SSELock
+{
+    const bool held;
+    explicit SSELock(bool wait = true) : held(xSemaphoreTakeRecursive(sseMutex, wait ? portMAX_DELAY : 0) == pdTRUE) {}
+    ~SSELock()
+    {
+        if (held)
+            xSemaphoreGiveRecursive(sseMutex);
+    }
+    explicit operator bool() const { return held; }
+};
+#endif
+
+// mDNS update management... re-announcing every 10 minutes.
+#define MDNS_ANNOUNCE_TIMEOUT (10 * 60 * 1000)
 // But not more often than every 10 seconds if pending updates.
 #define MDNS_UPDATE_INTERVAL (10 * 1000)
 static _millis_t lastMDNSupdate = 0;
@@ -235,40 +332,43 @@ struct ActiveRequest
 ActiveRequest activeRequests[MAX_CONCURRENT_REQUESTS];
 int activeRequestCount = 0;
 
-#define CLIENT_WRITE_TIMEOUT 100
-#define SSE_MAX_SKIPS 5
-// WiFiClient::availableForWrite() is not implemented on ESP32 (always 0), so poll the socket.
-static bool clientWritable(WiFiClient &client)
-{
-    int fd = client.fd();
-    if (fd < 0)
-        return false;
-    fd_set wfds;
-    FD_ZERO(&wfds);
-    FD_SET(fd, &wfds);
-    struct timeval tv = {0, 0};
-    return select(fd + 1, NULL, &wfds, NULL, &tv) > 0 && FD_ISSET(fd, &wfds);
-}
+#define CLIENT_WRITE_TIMEOUT 500
 static char writeBuffer[512];
-bool clientWrite(WiFiClient client, const char *data)
+// Send one SSE event. On failure the client is stopped, and the next
+// heartbeat or broadcast removes the subscription. With dropIfFull, a full
+// send buffer only loses this event (for the log viewer, which can afford it).
+static bool sendSSEEvent(WiFiClient &client, const char *event, const char *data, bool dropIfFull = false)
 {
-    size_t len = strlen(data);
-    size_t written = 0;
-#ifdef ESP8266
-    client.flush(); // make sure previous data all sent.
+#ifdef ESP32
+    // NetworkClient::write() can retry select() for 10 seconds on a stalled
+    // browser. Send the whole event in one nonblocking call instead, straight
+    // from the caller's strings (lwIP copies them before returning).
+    struct iovec parts[] = {
+        {(char *)"event: ", 7},
+        {(char *)event, strlen(event)},
+        {(char *)"\ndata: ", 7},
+        {(char *)data, strlen(data)},
+        {(char *)"\n\n", 2}};
+    struct msghdr message = {};
+    message.msg_iov = parts;
+    message.msg_iovlen = 5;
+    const ssize_t sent = sendmsg(client.fd(), &message, MSG_DONTWAIT);
+    if (sent == (ssize_t)(16 + parts[1].iov_len + parts[3].iov_len))
+        return true;
+    if (dropIfFull && sent < 0 && errno == EWOULDBLOCK)
+        return false; // nothing was written, the stream is still intact
+    ESP_LOGW(TAG, "Failed writing SSE %s event, sent %d (out of %d); errno %d; connection closed.", event, (int)sent, (int)(16 + parts[1].iov_len + parts[3].iov_len), errno);
 #else
-    if (!clientWritable(client))
-        return false;
+    (void)dropIfFull; // ESP8266 writes wait until sent or timed out
+    client.flush();   // make sure previous data all sent.
+    size_t length = snprintf_P(writeBuffer, sizeof(writeBuffer), PSTR("event: %s\ndata: %s\n\n"), event, data);
+    if (length < sizeof(writeBuffer) ? client.write(writeBuffer, length) == length
+                                     : client.printf("event: %s\ndata: %s\n\n", event, data) == length)
+        return true;
+    ESP_LOGW(TAG, "Failed writing SSE %s event, length %d; errno %d; connection closed.", event, (int)length, errno);
 #endif
-    written = client.write(data, len);
-    if (written == 0)
-    {
-        YIELD();
-        client.stop();
-        ESP_LOGW(TAG, "Failed writing to WiFi Client (%d of %d), connection closed.", written, len);
-        return false;
-    }
-    return true;
+    client.stop();
+    return false;
 }
 
 // Helper functions for connection throttling
@@ -327,19 +427,90 @@ void unregisterRequest()
     }
 }
 
+void notify_new_ipv4_address()
+{
+    TAKE_MUTEX();
+    new_ipv4_address = true;
+    GIVE_MUTEX();
+};
+
+#ifndef ESP8266
+void notify_new_ipv6_address()
+{
+    TAKE_MUTEX();
+    new_ipv6_address = true;
+    GIVE_MUTEX();
+};
+#endif
+
 #if defined(USE_DHT22) || defined(USE_AHT20)
-// Latest sensor readings, shared by web_loop (updates) and the full status JSON (new clients)
+// Latest temperature and humidity reading, shared by web_loop and build_status_json
 static float TemperatureRead = NAN;
 static float HumidityRead = NAN;
-static unsigned long lastTemperatureRead = 0;
 #endif
+
+#ifndef ESP8266
+String *ratgdoAuthenticate(HTTPAuthMethod mode, String enteredUsernameOrReq, String extraParams[])
+{
+    // ESP_LOGI(TAG, "Auth method: %d", mode);                // DIGEST_AUTH
+    // ESP_LOGI(TAG, "User: %s", enteredUsernameOrReq);       // Username
+    // ESP_LOGI(TAG, "Param 0: %s", extraParams[0].c_str());  // Realm
+    // ESP_LOGI(TAG, "Param 1: %s", extraParams[1].c_str());  // URI
+    if (mode != BASIC_AUTH && mode != DIGEST_AUTH)
+        return nullptr;
+    String *pw = new String(read_door_str(nvram_ratgdo_pw, "password").c_str());
+    return pw;
+}
+#endif
+
+// Returns false if a 401 challenge was sent.
+static bool requestAuthenticated()
+{
+    if (userConfig->getPasswordRequired())
+    {
+        if (server.hasHeader("X-API-Key"))
+        {
+            // This X-API-Key method is workaround for Safari web browser not supporting Digest Authentication properly.
+            if (strcmp(server.header("X-API-Key").c_str(), userConfig->getwwwCredentials()) != 0)
+            {
+                ESP_LOGW(TAG, "X-API-Key authentication request failed");
+                server.send(403, "text/plain", "Unauthorized API Key");
+                return false;
+            }
+        }
+#ifdef ESP8266
+        else if (!server.authenticateDigest(userConfig->getwwwUsername(), userConfig->getwwwCredentials()))
+#else
+        else if (!server.authenticate(ratgdoAuthenticate))
+#endif
+        {
+            ESP_LOGW(TAG, "Authentication request failed");
+            server.requestAuthentication(DIGEST_AUTH, www_realm);
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool isAuthenticated()
+{
+    return !userConfig->getPasswordRequired() ||
+           (server.hasHeader("X-API-Key") && strcmp(server.header("X-API-Key").c_str(), userConfig->getwwwCredentials()) == 0) ||
+#ifdef ESP8266
+           server.authenticateDigest(userConfig->getwwwUsername(), userConfig->getwwwCredentials());
+#else
+           server.authenticate(ratgdoAuthenticate);
+#endif
+}
 
 void web_loop()
 {
     if (!web_setup_done)
         return;
+    if (recoverStoppedOTAServices())
+        return;
 
-    static char *json = loop_json;
+    static char *json = status_json;
     _millis_t upTime = _millis();
     static _millis_t last_request_time = 0;
 
@@ -361,46 +532,103 @@ void web_loop()
     TAKE_MUTEX();
     JSON_START(json);
 #if defined(USE_DHT22) || defined(USE_AHT20)
-    int dht22Pin = userConfig->contains(cfg_dht22Pin) ? std::get<int>(userConfig->get(cfg_dht22Pin)) : -1;
-    const unsigned long TEMPERATURE_READ_INTERVAL = 15000; // 15 seconds
-
-    if (dht22Pin >= 0 || aht20_detected) {
-        unsigned long currentMillis = millis();
-        if (lastTemperatureRead == 0 || (currentMillis - lastTemperatureRead >= TEMPERATURE_READ_INTERVAL)) {
-            if (dht22Pin >= 0) {
-                static DHT dht(dht22Pin, DHT22);
-                dht.begin();
-                TemperatureRead = dht.readTemperature();
-                HumidityRead = dht.readHumidity();
-            } else {
-                // No DHT22 pin configured; use the auto-detected AHT20 (I2C) instead.
-                float tempC = NAN, hum = NAN;
-                if (read_aht20(tempC, hum)) {
-                    TemperatureRead = tempC;
-                    HumidityRead = hum;
-                } else {
-                    TemperatureRead = NAN;
-                    HumidityRead = NAN;
-                }
-            }
-            lastTemperatureRead = currentMillis;
-
-#ifndef ESP8266
-            if (!isnan(TemperatureRead) && !isnan(HumidityRead)) {
-                notify_homekit_temperature_humidity(TemperatureRead, HumidityRead);
-            }
+#ifdef USE_DHT22
+    int dht22Pin = userConfig->getDHT22Pin();
+#else
+    constexpr int dht22Pin = -1;
 #endif
-            // Only report when there is a new reading; adding these every loop forced an SSE broadcast each pass.
-            if (!isnan(TemperatureRead)) {
-                JSON_ADD_FLOAT("TemperatureRead", TemperatureRead);
-            }
-            if (!isnan(HumidityRead)) {
-                JSON_ADD_FLOAT("HumidityRead", HumidityRead);
-            }
-        }
+    static unsigned long lastTemperatureRead = 0;
+    constexpr unsigned long TEMPERATURE_READ_INTERVAL = 15000;
+    const unsigned long now = millis();
+    const bool due = lastTemperatureRead == 0 || (now - lastTemperatureRead >= TEMPERATURE_READ_INTERVAL);
+#ifdef USE_DHT22
+    if (dht22Pin >= 0 && due)
+    {
+        static DHT dht(dht22Pin, DHT22);
+        dht.begin();
+        TemperatureRead = dht.readTemperature();
+        HumidityRead = dht.readHumidity();
+        lastTemperatureRead = now;
+        if (!isnan(TemperatureRead))
+            JSON_ADD_FLOAT("TemperatureRead", TemperatureRead);
+        if (!isnan(HumidityRead))
+            JSON_ADD_FLOAT("HumidityRead", HumidityRead);
+#ifndef ESP8266
+        if (!isnan(TemperatureRead) && !isnan(HumidityRead))
+            notify_homekit_temperature_humidity(TemperatureRead, HumidityRead);
+#endif
     }
 #endif // USE_DHT22
-    // ...existing code...
+#ifdef USE_AHT20
+    if (dht22Pin < 0 && aht20_detected)
+    {
+        if (due)
+        {
+            aht20_start();
+            lastTemperatureRead = now;
+        }
+        if (aht20_read(TemperatureRead, HumidityRead))
+        {
+            if (!isnan(TemperatureRead))
+                JSON_ADD_FLOAT("TemperatureRead", TemperatureRead);
+            if (!isnan(HumidityRead))
+                JSON_ADD_FLOAT("HumidityRead", HumidityRead);
+            if (!isnan(TemperatureRead) && !isnan(HumidityRead))
+                notify_homekit_temperature_humidity(TemperatureRead, HumidityRead);
+        }
+    }
+#endif
+#endif // USE_DHT22 or USE_AHT20
+    if (garage_door.active && garage_door.current_state != lastDoorState)
+    {
+        ESP_LOGD(TAG, "Current Door State changing from %s to %s", DOOR_STATE(lastDoorState), DOOR_STATE(garage_door.current_state));
+        if (enableNTP && clockSet)
+        {
+            time_t timeNow = time(NULL);
+            if (lastDoorState == 0xff)
+            {
+                // initialize with saved time.
+                // lastDoorUpdateAt is milliseconds relative to system reboot time.
+                lastDoorUpdateAt = (userConfig->getDoorUpdateAt() != 0) ? ((userConfig->getDoorUpdateAt() - timeNow) * 1000) + upTime : 0;
+                lastDoorOpenAt = (userConfig->getDoorOpenAt() != 0) ? ((userConfig->getDoorOpenAt() - timeNow) * 1000) + upTime : 0;
+                lastDoorCloseAt = (userConfig->getDoorCloseAt() != 0) ? ((userConfig->getDoorCloseAt() - timeNow) * 1000) + upTime : 0;
+            }
+            else
+            {
+                // first state change after a reboot, so really is a state change.
+                lastDoorUpdateAt = upTime;
+                userConfig->set(cfg_doorUpdateAt, (int)timeNow);
+                if (garage_door.current_state == GarageDoorCurrentState::CURR_OPEN)
+                {
+                    lastDoorOpenAt = upTime;
+                    userConfig->set(cfg_doorOpenAt, (int)timeNow);
+                }
+                if (garage_door.current_state == GarageDoorCurrentState::CURR_CLOSED)
+                {
+                    lastDoorCloseAt = upTime;
+                    userConfig->set(cfg_doorCloseAt, (int)timeNow);
+                }
+                ESP8266_SAVE_CONFIG();
+            }
+        }
+        else
+        {
+            // No realtime set, use upTime.
+            lastDoorUpdateAt = (lastDoorState == 0xff) ? 0 : upTime;
+            if (garage_door.current_state == GarageDoorCurrentState::CURR_OPEN)
+                lastDoorOpenAt = lastDoorUpdateAt;
+            if (garage_door.current_state == GarageDoorCurrentState::CURR_CLOSED)
+                lastDoorCloseAt = lastDoorUpdateAt;
+        }
+        lastDoorState = garage_door.current_state;
+        // We send milliseconds relative to current time... ie updated X milliseconds ago
+        // First time through, zero offset from upTime, which is when we last rebooted)
+        JSON_ADD_INT(cfg_doorUpdateAt, (upTime - lastDoorUpdateAt));
+        JSON_ADD_INT(cfg_doorOpenAt, (upTime - lastDoorOpenAt));
+        JSON_ADD_INT(cfg_doorCloseAt, (upTime - lastDoorCloseAt));
+    }
+
+
 #ifdef RATGDO32_DISCO
     // Feature not available on ESP8266
     if (garage_door.has_distance_sensor)
@@ -408,41 +636,62 @@ void web_loop()
         if (vehicleStatusChange)
         {
             vehicleStatusChange = false;
-            JSON_ADD_STR("vehicleStatus", vehicleStatus);
+            JSON_ADD_STR(status_vehicleStatus, vehicleStatus);
         }
-        JSON_ADD_BOOL_C("assistLaser", laser.state(), last_reported_assist_laser);
+        if (HAS_LASER)
+        {
+            JSON_ADD_BOOL_C(status_assistLaser, laser.state(), last_reported_assist_laser);
+        }
     }
 #endif
     // Conditional macros, only add if value has changed
-    JSON_ADD_BOOL_C("paired", homekit_is_paired(), last_reported_paired);
+    JSON_ADD_BOOL_C(status_paired, homekit_is_paired(), last_reported_paired);
 #ifdef USE_GDOLIB
-    JSON_ADD_INT_C("gdoDetectedType", doorControlType, last_reported_doorControlType);
+    JSON_ADD_INT_C(status_gdoDetectedType, doorControlType, last_reported_doorControlType);
 #endif
-    JSON_ADD_STR_C("garageDoorState", DOOR_STATE(garage_door.current_state), garage_door.current_state, last_reported_garage_door.current_state);
-    JSON_ADD_STR_C("garageLockState", REMOTES_STATE(garage_door.current_lock), garage_door.current_lock, last_reported_garage_door.current_lock);
-    JSON_ADD_BOOL_C("garageLightOn", garage_door.light, last_reported_garage_door.light);
-    JSON_ADD_BOOL_C("garageMotion", garage_door.motion, last_reported_garage_door.motion);
-    JSON_ADD_BOOL_C("pinBasedObst", garage_door.pinModeObstructionSensor, last_reported_garage_door.pinModeObstructionSensor);
-    JSON_ADD_BOOL_C("garageObstructed", garage_door.obstructed, last_reported_garage_door.obstructed);
-    JSON_ADD_BOOL_C("garageSec1Emulated", garage_door.wallPanelEmulated, last_reported_garage_door.wallPanelEmulated);
-    if (doorControlType == 2)
+
+    JSON_ADD_STR_C(status_garageDoorState, DOOR_STATE(garage_door.current_state), garage_door.current_state, last_reported_garage_door.current_state);
+    JSON_ADD_STR_C(status_garageLockState, REMOTES_STATE(garage_door.current_lock), garage_door.current_lock, last_reported_garage_door.current_lock);
+    JSON_ADD_BOOL_C(status_garageLightOn, garage_door.light, last_reported_garage_door.light);
+    JSON_ADD_BOOL_C(status_garageMotion, garage_door.motion, last_reported_garage_door.motion);
+    JSON_ADD_BOOL_C(status_garageObstructed, garage_door.obstructed, last_reported_garage_door.obstructed);
+    JSON_ADD_BOOL_C(status_pinBasedObst, garage_door.pinModeObstructionSensor, last_reported_garage_door.pinModeObstructionSensor);
+    JSON_ADD_BOOL_C(status_garageSec1Emulated, garage_door.wallPanelEmulated, last_reported_garage_door.wallPanelEmulated);
+    if (doorControlType == DOOR_CONTROL_SEC_PLUS_V2)
     {
-        JSON_ADD_INT_C("batteryState", garage_door.batteryState, last_reported_garage_door.batteryState);
-        JSON_ADD_INT_C("openingsCount", garage_door.openingsCount, last_reported_garage_door.openingsCount);
+        JSON_ADD_INT_C(status_batteryState, garage_door.batteryState, last_reported_garage_door.batteryState);
+        JSON_ADD_INT_C(status_openingsCount, garage_door.openingsCount, last_reported_garage_door.openingsCount);
         JSON_ADD_INT_C(cfg_builtInTTC, garage_door.builtInTTC, last_reported_garage_door.builtInTTC);
-        JSON_ADD_INT_C("builtInTTCremaining", garage_door.builtInTTCremaining, last_reported_garage_door.builtInTTCremaining);
-        JSON_ADD_BOOL_C("builtInTTChold", garage_door.builtInTTChold, last_reported_garage_door.builtInTTChold);
+        JSON_ADD_INT_C(status_builtInTTCremaining, garage_door.builtInTTCremaining, last_reported_garage_door.builtInTTCremaining);
+        JSON_ADD_BOOL_C(status_builtInTTChold, garage_door.builtInTTChold, last_reported_garage_door.builtInTTChold);
     }
-    JSON_ADD_INT_C("openDuration", garage_door.openDuration, last_reported_garage_door.openDuration);
-    JSON_ADD_INT_C("closeDuration", garage_door.closeDuration, last_reported_garage_door.closeDuration);
-    JSON_ADD_INT_C("ttcActive", is_ttc_active(), last_reported_garage_door.ttcActive);
+    JSON_ADD_INT_C(status_openDuration, garage_door.openDuration, last_reported_garage_door.openDuration);
+    JSON_ADD_INT_C(status_closeDuration, garage_door.closeDuration, last_reported_garage_door.closeDuration);
+    JSON_ADD_INT_C(status_ttcActive, is_ttc_active(), last_reported_garage_door.ttcActive);
+    if (new_ipv4_address)
+    {
+        JSON_ADD_STR(cfg_localIP, userConfig->getLocalIP());
+        JSON_ADD_STR(cfg_subnetMask, userConfig->getSubnetMask());
+        JSON_ADD_STR(cfg_gatewayIP, userConfig->getGatewayIP());
+        JSON_ADD_STR(cfg_nameserverIP, userConfig->getNameserverIP());
+        new_ipv4_address = false;
+    }
+
+#ifndef ESP8266
+    if (new_ipv6_address)
+    {
+        JSON_ADD_STR(status_ipv6Addresses, ipv6_addresses);
+        new_ipv6_address = false;
+    }
+#endif
     // got any json?
     if (strlen(json) > 2)
     {
         // Have we added anything to the JSON string?
-        JSON_ADD_INT("upTime", upTime);
+        JSON_ADD_INT(status_upTime, upTime);
+        JSON_ADD_BOOL(status_includeSensitive, true);
         JSON_END();
-        if (strlen(json) > LOOP_JSON_BUFFER_SIZE * 8 / 10)
+        if (strlen(json) > STATUS_JSON_BUFFER_SIZE * 8 / 10)
         {
             ESP_LOGW(TAG, "WARNING web_loop JSON length: %d is over 80%% of available buffer", strlen(json));
         }
@@ -453,6 +702,7 @@ void web_loop()
         mdnsUpdatePending = true;
     }
     GIVE_MUTEX();
+    sendSSEHeartbeats();
     static time_t mdnsDoorUpdateAt = 0;
     if (lastDoorUpdateAt && !mdnsDoorUpdateAt)
     {
@@ -495,6 +745,7 @@ void setup_web()
 #ifndef ESP8266
     // We allocated json as a global block.  We are on dual core CPU.  We need to serialize access to the resource.
     jsonMutex = xSemaphoreCreateMutex();
+    sseMutex = xSemaphoreCreateRecursiveMutex();
 #endif
     last_reported_paired = homekit_is_paired();
 
@@ -523,7 +774,7 @@ void setup_web()
     server.on("/update", HTTP_POST, handle_update, handle_firmware_upload);
     server.onNotFound(handle_everything);
     // here the list of headers to be recorded
-    const char *headerkeys[] = {"If-None-Match"};
+    const char *headerkeys[] = {"If-None-Match", "X-API-Key"};
     size_t headerkeyssize = sizeof(headerkeys) / sizeof(char *);
     // ask server to track these headers
     server.collectHeaders(headerkeys, headerkeyssize);
@@ -554,6 +805,7 @@ void setup_web()
         ESP_LOGE(TAG, "Failed to add MDNS service for _http._tcp on port 80");
     }
 
+    protectSensitive = userConfig->getPasswordRequired() && userConfig->getProtectSensitive();
     if (MDNS.addService("ratgdo", "tcp", 80))
     {
         ESP_LOGI(TAG, "Added MDNS service for _ratgdo._tcp on port 80");
@@ -576,36 +828,18 @@ void handle_notfound()
     return;
 }
 
-#ifdef ESP8266
-#define AUTHENTICATE()                                                                                                                  \
-    if (userConfig->getPasswordRequired() && !server.authenticateDigest(userConfig->getwwwUsername(), userConfig->getwwwCredentials())) \
-        return server.requestAuthentication(DIGEST_AUTH, www_realm);
-#else
-String *ratgdoAuthenticate(HTTPAuthMethod mode, String enteredUsernameOrReq, String extraParams[])
-{
-    // ESP_LOGI(TAG, "Auth method: %d", mode);                // DIGEST_AUTH
-    // ESP_LOGI(TAG, "User: %s", enteredUsernameOrReq);       // Username
-    // ESP_LOGI(TAG, "Param 0: %s", extraParams[0].c_str());  // Realm
-    // ESP_LOGI(TAG, "Param 1: %s", extraParams[1].c_str());  // URI
-    String *pw = new String(read_door_str(nvram_ratgdo_pw, "password").c_str());
-    return pw;
-}
-
-#define AUTHENTICATE()                                                                 \
-    if (userConfig->getPasswordRequired() && !server.authenticate(ratgdoAuthenticate)) \
-        return server.requestAuthentication(DIGEST_AUTH, www_realm);
-#endif
-
 void handle_auth()
 {
-    AUTHENTICATE();
+    if (!requestAuthenticated())
+        return;
     server.send_P(200, type_txt, PSTR("Authenticated"));
     return;
 }
 
 void handle_reset()
 {
-    AUTHENTICATE();
+    if (!requestAuthenticated())
+        return;
     ESP_LOGI(TAG, "... reset requested");
 #ifdef ESP8266
     homekit_storage_reset();
@@ -659,13 +893,14 @@ void load_page(const char *page)
         server.send_P(303, type_txt, "", 0);
         return;
     }
-    else if (webcontent.count(page) == 0)
+    else if (find_webcontent(std::string_view(page)) == nullptr)
         return handle_notfound();
 
-    const unsigned char *data = webcontent.at(page).data;
-    int length = webcontent.at(page).length;
-    const char *typeP = webcontent.at(page).type;
-    const char *crc32 = webcontent.at(page).crc32.c_str();
+    const pageContent *content = find_webcontent(std::string_view(page));
+    const unsigned char *data = content->data;
+    int length = content->length;
+    const char *typeP = content->type;
+    const char *crc32 = content->crc32;
     // need local copy as strcmp_P cannot take two PSTR()'s
     char type[MAX_MIME_TYPE_LEN];
     strncpy_P(type, typeP, MAX_MIME_TYPE_LEN);
@@ -723,13 +958,25 @@ void handle_everything()
     const char *uri = page.c_str();
 
     // too verbose... ESP_LOGI(TAG, "Handle everything for %s", uri);
-    if (builtInUri.count(uri) > 0)
+    if (const auto *handler = find_builtInHandler(std::string_view(uri)))
     {
         // requested page matches one of our built-in handlers
         ESP_LOGD(TAG, "Client %s requesting: %s (method: %s)", server.client().remoteIP().toString().c_str(), uri, http_methods[method]);
-        if (method == builtInUri.at(uri).first)
+        if (method == handler->first)
         {
-            builtInUri.at(uri).second();
+            // WiFi provisioning is unauthenticated in Soft AP mode, but must
+            // require credentials once the device is on the LAN.
+            if (!softAPmode &&
+                (!strcmp(uri, "/setssid") || !strcmp(uri, "/wifinets") ||
+                 !strcmp(uri, "/rescan") || !strcmp(uri, "/wifiap")))
+            {
+                if (!requestAuthenticated())
+                {
+                    unregisterRequest();
+                    return;
+                }
+            }
+            handler->second();
         }
         else
         {
@@ -757,6 +1004,14 @@ void handle_everything()
     else if (method == HTTP_GET || method == HTTP_HEAD)
     {
         // HTTP_GET that does not match a built-in handler
+        if (!softAPmode && page.equals("/wifiap.html"))
+        {
+            if (!requestAuthenticated())
+            {
+                unregisterRequest();
+                return;
+            }
+        }
         if (page.equals("/"))
         {
             load_page("/index.html");
@@ -777,14 +1032,18 @@ void handle_everything()
 void build_status_json(char *json)
 {
     // Build the JSON string
+    const bool includeSensitive = !protectSensitive || isAuthenticated();
     _millis_t upTime = _millis();
+
     JSON_START(json);
-    JSON_ADD_STR("gitRepo", gitRepo);
-    JSON_ADD_INT("upTime", upTime);
+    JSON_ADD_STR(status_gitRepo, gitRepo);
+    JSON_ADD_INT(status_upTime, upTime);
+    JSON_ADD_STR(status_manufacturer, MANUF_NAME);
+    JSON_ADD_STR(status_model, MODEL_NAME);
     JSON_ADD_STR(cfg_deviceName, userConfig->getDeviceName());
-    JSON_ADD_STR("userName", userConfig->getwwwUsername());
-    JSON_ADD_BOOL("paired", homekit_is_paired());
-    JSON_ADD_STR("firmwareVersion", std::string(AUTO_VERSION).c_str());
+    JSON_ADD_STR(status_userName, includeSensitive ? userConfig->getwwwUsername() : authRequired);
+    JSON_ADD_BOOL(status_paired, homekit_is_paired());
+    JSON_ADD_STR(status_firmwareVersion, std::string(AUTO_VERSION).c_str());
 #ifdef GRGDO1_V1
     JSON_ADD_STR("hardwareRevision", "rev1");
 #elif defined(GRGDO1_V3)
@@ -796,111 +1055,129 @@ void build_status_json(char *json)
     JSON_ADD_STR(cfg_subnetMask, userConfig->getSubnetMask());
     JSON_ADD_STR(cfg_gatewayIP, userConfig->getGatewayIP());
     JSON_ADD_STR(cfg_nameserverIP, userConfig->getNameserverIP());
-    JSON_ADD_STR("macAddress", WiFi.macAddress().c_str());
-    JSON_ADD_STR("wifiSSID", WiFi.SSID().c_str());
-    JSON_ADD_STR("wifiRSSI", (std::to_string(WiFi.RSSI()) + " dBm, Channel " + std::to_string(WiFi.channel())).c_str());
-    JSON_ADD_STR("wifiBSSID", WiFi.BSSIDstr().c_str());
+    JSON_ADD_STR(status_macAddress, includeSensitive ? WiFi.macAddress().c_str() : authRequired);
+    JSON_ADD_STR(status_wifiSSID, includeSensitive ? WiFi.SSID().c_str() : authRequired);
+    JSON_ADD_STR(status_wifiRSSI, (std::to_string(WiFi.RSSI()) + " dBm, Channel " + std::to_string(WiFi.channel())).c_str());
+    JSON_ADD_STR(status_wifiBSSID, includeSensitive ? WiFi.BSSIDstr().c_str() : authRequired);
 #ifdef ESP8266
-    JSON_ADD_BOOL("lockedAP", wifiConf.bssid_set);
+    JSON_ADD_BOOL(status_lockedAP, wifiConf.bssid_set);
 #else
-    JSON_ADD_BOOL("lockedAP", false);
+    JSON_ADD_BOOL(status_lockedAP, false);
 #endif
-    JSON_ADD_INT("wifiPower", userConfig->getWifiPower());
+    JSON_ADD_INT(cfg_wifiPower, userConfig->getWifiPower());
     JSON_ADD_INT(cfg_GDOSecurityType, (uint32_t)userConfig->getGDOSecurityType());
 #ifdef USE_GDOLIB
     JSON_ADD_BOOL("gdoAutoAvailable", true);
-    JSON_ADD_INT("gdoDetectedType", doorControlType);
+    JSON_ADD_INT(status_gdoDetectedType, doorControlType);
 #else
     JSON_ADD_BOOL("gdoAutoAvailable", false);
 #endif
-    JSON_ADD_BOOL("garageSec1Emulated", garage_door.wallPanelEmulated);
-    JSON_ADD_STR("garageDoorState", garage_door.active ? DOOR_STATE(garage_door.current_state) : DOOR_STATE(255));
-    JSON_ADD_STR("garageLockState", REMOTES_STATE(garage_door.current_lock));
-    JSON_ADD_BOOL("garageLightOn", garage_door.light);
-    JSON_ADD_BOOL("garageMotion", garage_door.motion);
-    JSON_ADD_BOOL("garageObstructed", garage_door.obstructed);
-    JSON_ADD_BOOL("pinBasedObst", garage_door.pinModeObstructionSensor);
+    JSON_ADD_BOOL(status_garageSec1Emulated, garage_door.wallPanelEmulated);
+    JSON_ADD_STR(status_garageDoorState, includeSensitive ? (garage_door.active ? DOOR_STATE(garage_door.current_state) : DOOR_STATE(255)) : authRequired);
+    JSON_ADD_STR(status_garageLockState, includeSensitive ? REMOTES_STATE(garage_door.current_lock) : authRequired);
+    JSON_ADD_BOOL(status_garageLightOn, includeSensitive ? garage_door.light : false);
+    JSON_ADD_BOOL(status_garageMotion, includeSensitive ? garage_door.motion : false);
+    JSON_ADD_BOOL(status_garageObstructed, includeSensitive ? garage_door.obstructed : false);
+    JSON_ADD_BOOL(status_pinBasedObst, garage_door.pinModeObstructionSensor);
     JSON_ADD_BOOL(cfg_passwordRequired, userConfig->getPasswordRequired());
+    JSON_ADD_BOOL(cfg_protectSensitive, protectSensitive);
+    JSON_ADD_BOOL(status_includeSensitive, includeSensitive);
     JSON_ADD_INT(cfg_rebootSeconds, (uint32_t)userConfig->getRebootSeconds());
-    JSON_ADD_INT("freeHeap", free_heap);
-    JSON_ADD_INT("minHeap", min_heap);
-    JSON_ADD_INT("crashCount", abs(crashCount));
+    JSON_ADD_INT(status_freeHeap, free_heap);
+    JSON_ADD_INT(status_minHeap, min_heap);
+#ifndef ESP8266
+    JSON_ADD_INT(status_maxAllocHeap, max_alloc_heap);
+#endif
+    JSON_ADD_INT(status_crashCount, abs(crashCount));
     JSON_ADD_BOOL(cfg_staticIP, userConfig->getStaticIP());
     JSON_ADD_BOOL(cfg_syslogEn, userConfig->getSyslogEn());
-    JSON_ADD_STR(cfg_syslogIP, userConfig->getSyslogIP());
+    JSON_ADD_STR(cfg_syslogIP, includeSensitive ? userConfig->getSyslogIP() : "0.0.0.0");
     JSON_ADD_INT(cfg_syslogPort, userConfig->getSyslogPort());
     JSON_ADD_INT(cfg_syslogFacility, userConfig->getSyslogFacility());
     JSON_ADD_INT(cfg_logLevel, userConfig->getLogLevel());
     JSON_ADD_INT(cfg_TTCseconds, userConfig->getTTCseconds());
     JSON_ADD_BOOL(cfg_TTClight, userConfig->getTTClight());
+    JSON_ADD_BOOL(cfg_lightHomeKit, userConfig->getLightHomeKit());
     JSON_ADD_INT(cfg_motionTriggers, (uint32_t)motionTriggers.asInt);
     JSON_ADD_INT(cfg_LEDidle, userConfig->getLEDidle());
     // We send milliseconds relative to current time... ie updated X milliseconds ago
-    JSON_ADD_INT(cfg_doorUpdateAt, (upTime - lastDoorUpdateAt));
-    JSON_ADD_INT(cfg_doorOpenAt, (upTime - lastDoorOpenAt));
-    JSON_ADD_INT(cfg_doorCloseAt, (upTime - lastDoorCloseAt));
-    JSON_ADD_BOOL("enableNTP", enableNTP);
-    if (enableNTP && (bool)clockSet)
+    JSON_ADD_INT(cfg_doorUpdateAt, includeSensitive ? (upTime - lastDoorUpdateAt) : upTime);
+    JSON_ADD_INT(cfg_doorOpenAt, includeSensitive ? (upTime - lastDoorOpenAt) : upTime);
+    JSON_ADD_INT(cfg_doorCloseAt, includeSensitive ? (upTime - lastDoorCloseAt) : upTime);
+    JSON_ADD_BOOL(cfg_enableNTP, enableNTP);
+    if (enableNTP)
     {
-        JSON_ADD_INT("serverTime", time(NULL));
+        if (clockSet)
+        {
+            JSON_ADD_INT(status_serverTime, time(NULL));
+        }
+        JSON_ADD_STR(cfg_ntpServer, userConfig->getNTPServer());
+        JSON_ADD_STR(cfg_timeZone, userConfig->getTimeZone());
     }
-    JSON_ADD_STR(cfg_ntpServer, userConfig->getNTPServer());
-    // Send default timezone if configuration is empty to prevent JavaScript errors
-    const char *tz = userConfig->getTimeZone();
-    JSON_ADD_STR(cfg_timeZone, (tz && strlen(tz) > 0) ? tz : "Etc/UTC;UTC0");
     JSON_ADD_BOOL(cfg_dcOpenClose, userConfig->getDCOpenClose());
     JSON_ADD_BOOL(cfg_dcBypassTTC, userConfig->getDCBypassTTC());
     JSON_ADD_BOOL(cfg_obstFromStatus, userConfig->getObstFromStatus());
     JSON_ADD_INT(cfg_dcDebounceDuration, userConfig->getDCDebounceDuration());
-    JSON_ADD_STR("qrPayload", qrPayload);
-    if (doorControlType == 2)
+    if (includeSensitive)
+        JSON_ADD_STR(status_qrPayload, qrPayload);
+    if (doorControlType == DOOR_CONTROL_SEC_PLUS_V2)
     {
-        JSON_ADD_INT("batteryState", garage_door.batteryState);
-        JSON_ADD_INT("openingsCount", garage_door.openingsCount);
+        JSON_ADD_INT(status_batteryState, garage_door.batteryState);
+        JSON_ADD_INT(status_openingsCount, includeSensitive ? garage_door.openingsCount : 0);
         JSON_ADD_INT(cfg_builtInTTC, userConfig->getBuiltInTTC());
-        JSON_ADD_INT("builtInTTCremaining", garage_door.builtInTTCremaining);
-        JSON_ADD_BOOL("builtInTTChold", garage_door.builtInTTChold);
+        JSON_ADD_INT(status_builtInTTCremaining, includeSensitive ? garage_door.builtInTTCremaining : 0);
+        if (includeSensitive)
+        {
+            JSON_ADD_BOOL(status_builtInTTChold, garage_door.builtInTTChold);
+        }
         JSON_ADD_BOOL(cfg_useToggle, userConfig->getUseToggle());
+#ifndef USE_GDOLIB
+        JSON_ADD_STR(status_gdoFirmware, gdoFirmwareVersion);
+#endif // USE_GDOLIB
     }
-    if (garage_door.openDuration)
+    if (includeSensitive && garage_door.openDuration)
     {
-        JSON_ADD_INT("openDuration", garage_door.openDuration);
+        JSON_ADD_INT(status_openDuration, garage_door.openDuration);
         snprintf_P(writeBuffer, sizeof(writeBuffer), PSTR("{ \"max\": %d, \"count\": %d, \"duration\": [ %d, %d, %d, %d, %d, %d ] }"),
                    openHistory.max, openHistory.count,
                    openHistory(1), openHistory(2), openHistory(3), openHistory(4), openHistory(5), openHistory(6));
-        JSON_ADD_RAW("openHistory", writeBuffer);
+        JSON_ADD_RAW(status_openHistory, writeBuffer);
     }
-    if (garage_door.closeDuration)
+    if (includeSensitive && garage_door.closeDuration)
     {
-        JSON_ADD_INT("closeDuration", garage_door.closeDuration);
+        JSON_ADD_INT(status_closeDuration, garage_door.closeDuration);
         snprintf_P(writeBuffer, sizeof(writeBuffer), PSTR("{ \"max\": %d, \"count\": %d, \"duration\": [ %d, %d, %d, %d, %d, %d ] }"),
                    closeHistory.max, closeHistory.count,
                    closeHistory(1), closeHistory(2), closeHistory(3), closeHistory(4), closeHistory(5), closeHistory(6));
-        JSON_ADD_RAW("closeHistory", writeBuffer);
+        JSON_ADD_RAW(status_closeHistory, writeBuffer);
     }
 #ifdef ESP8266
 #define accessoryID arduino_homekit_get_running_server() ? arduino_homekit_get_running_server()->accessory_id : "Inactive"
 #define clientCount arduino_homekit_get_running_server() ? arduino_homekit_get_running_server()->nfds : 0
-    JSON_ADD_STR("accessoryID", accessoryID);
-    JSON_ADD_INT("clients", clientCount);
-    JSON_ADD_BOOL("lockedAP", wifiConf.bssid_set);
-    JSON_ADD_INT("wifiPhyMode", userConfig->getWifiPhyMode());
-    JSON_ADD_INT("minStack", ESP.getFreeContStack());
+    JSON_ADD_STR(status_accessoryID, accessoryID);
+    JSON_ADD_INT(status_clients, clientCount);
+    JSON_ADD_BOOL(status_lockedAP, wifiConf.bssid_set);
+    JSON_ADD_INT(cfg_wifiPhyMode, userConfig->getWifiPhyMode());
+    JSON_ADD_INT(status_minStack, ESP.getFreeContStack());
 #else
+    JSON_ADD_INT(status_minStack, static_cast<uint32_t>(uxTaskGetStackHighWaterMark(nullptr)));
+    if (homespanTask != nullptr)
+    {
+        JSON_ADD_INT(status_minHomeSpanStack, static_cast<uint32_t>(uxTaskGetStackHighWaterMark(homespanTask)));
+    }
     JSON_ADD_INT(cfg_occupancyDuration, userConfig->getOccupancyDuration());
     JSON_ADD_BOOL(cfg_enableIPv6, userConfig->getEnableIPv6());
-    JSON_ADD_STR("ipv6Addresses", ipv6_addresses);
+    JSON_ADD_STR(status_ipv6Addresses, includeSensitive ? ipv6_addresses : authRequired);
 #ifdef RATGDO32_DISCO
-    JSON_ADD_BOOL("distanceSensor", garage_door.has_distance_sensor);
+    JSON_ADD_BOOL(status_distanceSensor, garage_door.has_distance_sensor);
     JSON_ADD_BOOL("hasLaser", HAS_LASER);
     if (garage_door.has_distance_sensor)
     {
-        JSON_ADD_STR("vehicleStatus", vehicleStatus);
-        JSON_ADD_INT("vehicleDist", (uint32_t)vehicleDistance);
-        if (HAS_LASER)
+        JSON_ADD_STR(status_vehicleStatus, includeSensitive ? vehicleStatus : authRequired);
+        JSON_ADD_INT(status_vehicleDist, includeSensitive ? (uint32_t)vehicleDistance : 0);
+        if (includeSensitive && HAS_LASER)
         {
-            last_reported_assist_laser = laser.state();
-            JSON_ADD_BOOL("assistLaser", last_reported_assist_laser);
+            JSON_ADD_BOOL(status_assistLaser, laser.state());
         }
     }
     JSON_ADD_BOOL(cfg_vehicleHomeKit, userConfig->getVehicleHomeKit());
@@ -916,7 +1193,6 @@ void build_status_json(char *json)
     }
 #endif
     JSON_ADD_BOOL(cfg_homespanCLI, userConfig->getEnableHomeSpanCLI());
-    JSON_ADD_BOOL(cfg_lightHomeKit, userConfig->getLightHomeKit());
     JSON_ADD_BOOL(cfg_motionHomeKit, userConfig->getMotionHomeKit());
 #endif
 #ifdef USE_DHT22
@@ -926,15 +1202,15 @@ void build_status_json(char *json)
     JSON_ADD_BOOL("aht20Detected", aht20_detected);
 #endif
 #if defined(USE_DHT22) || defined(USE_AHT20)
-    // Cached readings so a newly connected browser does not wait for the next sensor read
-    if (!isnan(TemperatureRead))
+    // Last reading, so a newly opened page doesn't wait for the next one
+    if (includeSensitive && !isnan(TemperatureRead))
         JSON_ADD_FLOAT("TemperatureRead", TemperatureRead);
-    if (!isnan(HumidityRead))
+    if (includeSensitive && !isnan(HumidityRead))
         JSON_ADD_FLOAT("HumidityRead", HumidityRead);
 #endif
-    JSON_ADD_INT("webRequests", request_count);
-    JSON_ADD_INT("webMaxResponseTime", max_response_time);
-    JSON_ADD_INT("ttcActive", is_ttc_active());
+    JSON_ADD_INT(status_webRequests, request_count);
+    JSON_ADD_INT(status_webMaxResponseTime, max_response_time);
+    JSON_ADD_INT(status_ttcActive, includeSensitive ? is_ttc_active() : 0);
     JSON_END();
 }
 
@@ -947,8 +1223,6 @@ void add_static_mdns()
     MDNS.addServiceTxt("ratgdo", "tcp", "firmwareDate", __DATE__ " " __TIME__);
     MDNS.addServiceTxt("ratgdo", "tcp", cfg_deviceName, userConfig->getDeviceName());
     MDNS.addServiceTxt("ratgdo", "tcp", "gitRepo", gitRepo);
-    MDNS.addServiceTxt("ratgdo", "tcp", "macAddress", WiFi.macAddress().c_str());
-    MDNS.addServiceTxt("ratgdo", "tcp", "wifiSSID", WiFi.SSID().c_str());
 #ifdef RATGDO32_DISCO
     MDNS.addServiceTxt("ratgdo", "tcp", "distanceSensor", garage_door.has_distance_sensor ? "true" : "false");
 #endif
@@ -958,43 +1232,101 @@ void add_dynamic_mdns()
 {
     // Values that may change during runtime
     ESP_LOGD(TAG, "Updating dynamic mDNS TXT records");
-    _millis_t upTime = _millis();
-    MDNS.addServiceTxt("ratgdo", "tcp", "upTime", std::to_string(upTime).c_str());
-    MDNS.addServiceTxt("ratgdo", "tcp", "wifiRSSI", std::to_string(WiFi.RSSI()).c_str());
-    MDNS.addServiceTxt("ratgdo", "tcp", "wifiChannel", std::to_string(WiFi.channel()).c_str());
-    MDNS.addServiceTxt("ratgdo", "tcp", "wifiBSSID", WiFi.BSSIDstr().c_str());
-    MDNS.addServiceTxt("ratgdo", "tcp", "paired", homekit_is_paired() ? "true" : "false");
-    MDNS.addServiceTxt("ratgdo", "tcp", "garageDoorState", DOOR_STATE(garage_door.current_state));
-    MDNS.addServiceTxt("ratgdo", "tcp", "garageLockState", REMOTES_STATE(garage_door.current_lock));
-    MDNS.addServiceTxt("ratgdo", "tcp", "garageLightOn", garage_door.light ? "true" : "false");
-    MDNS.addServiceTxt("ratgdo", "tcp", "garageMotion", garage_door.motion ? "true" : "false");
-    MDNS.addServiceTxt("ratgdo", "tcp", "garageObstructed", garage_door.obstructed ? "true" : "false");
-    if (doorControlType == 2)
+    // Keys must have stable addresses: the map compares pointers, not their contents.
+    static std::unordered_map<const char *, std::string> lastValues;
+    const auto addTxt = [](const char *key, const char *value)
     {
-        MDNS.addServiceTxt("ratgdo", "tcp", "batteryState", std::to_string(garage_door.batteryState).c_str());
-        MDNS.addServiceTxt("ratgdo", "tcp", "openingsCount", std::to_string(garage_door.openingsCount).c_str());
-        MDNS.addServiceTxt("ratgdo", "tcp", cfg_builtInTTC, std::to_string(userConfig->getBuiltInTTC()).c_str());
-    }
-    MDNS.addServiceTxt("ratgdo", "tcp", cfg_TTCseconds, std::to_string(userConfig->getTTCseconds()).c_str());
-    MDNS.addServiceTxt("ratgdo", "tcp", "openDuration", std::to_string(garage_door.openDuration).c_str());
-    MDNS.addServiceTxt("ratgdo", "tcp", "closeDuration", std::to_string(garage_door.closeDuration).c_str());
-    MDNS.addServiceTxt("ratgdo", "tcp", cfg_passwordRequired, userConfig->getPasswordRequired() ? "true" : "false");
-    // We send milliseconds relative to current time... ie updated X milliseconds ago
-    MDNS.addServiceTxt("ratgdo", "tcp", cfg_doorUpdateAt, std::to_string(upTime - lastDoorUpdateAt).c_str());
-    MDNS.addServiceTxt("ratgdo", "tcp", cfg_doorOpenAt, std::to_string(upTime - lastDoorOpenAt).c_str());
-    MDNS.addServiceTxt("ratgdo", "tcp", cfg_doorCloseAt, std::to_string(upTime - lastDoorCloseAt).c_str());
-#ifdef RATGDO32_DISCO
-    if (garage_door.has_distance_sensor)
+        const auto previous = lastValues.find(key);
+        if (previous != lastValues.end() && previous->second == value)
+            return;
+        ESP_LOGV(TAG, "Updating mDNS TXT record %s=%s", key, value);
+        // Underscore optional for ESP32, must be ommitted for ESP8266
+        MDNS.addServiceTxt("ratgdo", "tcp", key, value);
+        lastValues[key] = value;
+    };
+    const auto removeTxt = [](const char *key)
     {
-        MDNS.addServiceTxt("ratgdo", "tcp", "vehicleStatus", (const char *)vehicleStatus);
-        MDNS.addServiceTxt("ratgdo", "tcp", "vehicleDist", std::to_string((uint32_t)vehicleDistance).c_str());
-    }
+#ifdef ESP8266
+        // No leading underscores for ESP8266 mDNS service names
+        MDNS.removeServiceTxt("esp8266", "ratgdo", "tcp", key);
+#else
+        // underscore required for ESP32 mDNS service names when using underlying library API directly
+        mdns_service_txt_item_remove("_ratgdo", "_tcp", key);
 #endif
+        lastValues.erase(key);
+    };
+    static bool lastProtectSensitive = false;
+
+    _millis_t upTime = _millis();
+    addTxt(status_upTime, std::to_string(upTime).c_str());
+    addTxt(status_paired, homekit_is_paired() ? "true" : "false");
+    addTxt(cfg_protectSensitive, protectSensitive ? "true" : "false");
+    if (lastProtectSensitive != protectSensitive)
+    {
+        lastProtectSensitive = protectSensitive;
+        if (protectSensitive)
+        {
+            ESP_LOGD(TAG, "Removing sensitive mDNS TXT records");
+            removeTxt(status_garageDoorState);
+            removeTxt(status_garageLockState);
+            removeTxt(status_garageLightOn);
+            removeTxt(status_garageMotion);
+            removeTxt(status_garageObstructed);
+            removeTxt(status_openingsCount);
+            removeTxt(cfg_doorUpdateAt);
+            removeTxt(cfg_doorOpenAt);
+            removeTxt(cfg_doorCloseAt);
+#ifdef RATGDO32_DISCO
+            removeTxt(status_vehicleStatus);
+            removeTxt(status_vehicleDist);
+#endif
+        }
+        else
+        {
+            ESP_LOGD(TAG, "Restoring sensitive mDNS TXT records");
+        }
+    }
+    if (!protectSensitive)
+    {
+        addTxt(status_garageDoorState, DOOR_STATE(garage_door.current_state));
+        addTxt(status_garageLockState, REMOTES_STATE(garage_door.current_lock));
+        // We send milliseconds relative to current time... ie updated X milliseconds ago
+        addTxt(cfg_doorUpdateAt, std::to_string(upTime - lastDoorUpdateAt).c_str());
+        addTxt(cfg_doorOpenAt, std::to_string(upTime - lastDoorOpenAt).c_str());
+        addTxt(cfg_doorCloseAt, std::to_string(upTime - lastDoorCloseAt).c_str());
+        addTxt(status_garageLightOn, garage_door.light ? "true" : "false");
+        addTxt(status_garageMotion, garage_door.motion ? "true" : "false");
+        addTxt(status_garageObstructed, garage_door.obstructed ? "true" : "false");
+        if (doorControlType == DOOR_CONTROL_SEC_PLUS_V2)
+        {
+            addTxt(status_openingsCount, std::to_string(garage_door.openingsCount).c_str());
+        }
+#ifdef RATGDO32_DISCO
+        if (garage_door.has_distance_sensor)
+        {
+            addTxt(status_vehicleStatus, (const char *)vehicleStatus);
+            addTxt(status_vehicleDist, std::to_string((uint32_t)vehicleDistance).c_str());
+        }
+#endif
+    }
+
+    if (doorControlType == DOOR_CONTROL_SEC_PLUS_V2)
+    {
+        addTxt(status_batteryState, std::to_string(garage_door.batteryState).c_str());
+        addTxt(cfg_builtInTTC, std::to_string(userConfig->getBuiltInTTC()).c_str());
+#ifndef USE_GDOLIB
+        addTxt(status_gdoFirmware, (const char *)gdoFirmwareVersion);
+#endif // USE_GDOLIB
+    }
+    addTxt(cfg_TTCseconds, std::to_string(userConfig->getTTCseconds()).c_str());
+    addTxt(status_openDuration, std::to_string(garage_door.openDuration).c_str());
+    addTxt(status_closeDuration, std::to_string(garage_door.closeDuration).c_str());
+    addTxt(cfg_passwordRequired, userConfig->getPasswordRequired() ? "true" : "false");
     if (enableNTP && (bool)clockSet)
     {
-        MDNS.addServiceTxt("ratgdo", "tcp", "serverTime", std::to_string(time(NULL)).c_str());
-        MDNS.addServiceTxt("ratgdo", "tcp", "serverTimeStr", (const char *)timeString());
-        MDNS.addServiceTxt("ratgdo", "tcp", cfg_timeZone, userConfig->getTimeZone());
+        addTxt(status_serverTime, std::to_string(time(NULL)).c_str());
+        addTxt(status_serverTimeStr, (const char *)timeString());
+        addTxt(cfg_timeZone, userConfig->getTimeZone());
     }
 #ifdef ESP8266
     MDNS.announce();
@@ -1017,7 +1349,7 @@ void handle_status()
     build_status_json(json);
     build_time = (uint32_t)(_millis() - startTime);
 
-    last_reported_garage_door = garage_door;
+    // A status request must not consume a pending change for another browser.
     server.sendHeader(F("Cache-Control"), F("no-cache, no-store"));
     server.send_P(200, type_json, json);
     response_time = _millis() - startTime;
@@ -1028,7 +1360,7 @@ void handle_status()
     }
     else
     {
-        ESP_LOGI(TAG, "JSON status: %d (%d%%), build time %lums, response time: %lums", strlen(json), strlen(json) * 100 / STATUS_JSON_BUFFER_SIZE, build_time, response_time);
+        ESP_LOGD(TAG, "JSON status: %d (%d%%), build time %lums, response time: %lums", strlen(json), strlen(json) * 100 / STATUS_JSON_BUFFER_SIZE, build_time, response_time);
     }
     GIVE_MUTEX();
     return;
@@ -1077,6 +1409,7 @@ bool helperGarageLockState(const std::string &key, const char *value, configSett
 
 bool helperCredentials(const std::string &key, const char *value, configSetting *action)
 {
+#define PTR1 ((const char *)1)
     const char *newUsername = strstr(value, "username");
     const char *newCredentials = strstr(value, "credentials");
     const char *newPassword = strstr(value, "password");
@@ -1089,11 +1422,18 @@ bool helperCredentials(const std::string &key, const char *value, configSetting 
     newUsername = strchr(newUsername, ':') + 1;
     newCredentials = strchr(newCredentials, ':') + 1;
     newPassword = strchr(newPassword, ':') + 1;
+    // check that none of the strchr() calls failed.
+    if ((newUsername == PTR1) || (newCredentials == PTR1) || (newPassword == PTR1))
+        return false;
     // for strings find the double quote
     newUsername = strchr(newUsername, '"') + 1;
     newCredentials = strchr(newCredentials, '"') + 1;
     newPassword = strchr(newPassword, '"') + 1;
+    // Again check that none of the strchr() calls failed.
+    if ((newUsername == PTR1) || (newCredentials == PTR1) || (newPassword == PTR1))
+        return false;
     // null terminate the strings (at closing quote).
+    // We are trusting that if the first quote was found, the second quote will be found as well (so strchr will not return NULL)
     *strchr(newUsername, '"') = (char)0;
     *strchr(newCredentials, '"') = (char)0;
     *strchr(newPassword, '"') = (char)0;
@@ -1126,16 +1466,24 @@ bool helperUpdateUnderway(const std::string &key, const char *value, configSetti
     md5 = strchr(md5, ':') + 1;
     size = strchr(size, ':') + 1;
     uuid = strchr(uuid, ':') + 1;
+    // check that none of the strchr() calls failed.
+    if ((md5 == PTR1) || (size == PTR1) || (uuid == PTR1))
+        return false;
     // for strings find the double quote
     md5 = strchr(md5, '"') + 1;
     uuid = strchr(uuid, '"') + 1;
+    // again, check that none of the strchr() calls failed.
+    if ((md5 == PTR1) || (uuid == PTR1))
+        return false;
     // null terminate the strings (at closing quote).
+    // We are trusting that if the first quote was found, the second quote will be found as well (so strchr will not return NULL)
     *strchr(md5, '"') = (char)0;
     *strchr(uuid, '"') = (char)0;
     // ESP_LOGI(TAG,"MD5: %s, UUID: %s, Size: %d", md5, uuid, atoi(size));
     // save values...
     strlcpy(firmwareMD5, md5, sizeof(firmwareMD5));
-    firmwareSize = atoi(size);
+    firmwareSize = (size_t)atoi(size);
+    SSELock lock;
     for (uint32_t channel = 0; channel < SSE_MAX_CHANNELS; channel++)
     {
         if (subscription[channel].SSEconnected && subscription[channel].clientUUID == uuid && subscription[channel].client.connected())
@@ -1173,87 +1521,111 @@ void factoryReset()
 #ifdef RATGDO32_DISCO
 bool helperAssistLaser(const std::string &key, const char *value, configSetting *action)
 {
-    if (atoi(value) == 1)
+    switch (atoi(value))
+    {
+    case 1:
         laser.on();
-    else
+        break;
+    default:
         laser.off();
-    notify_homekit_laser(atoi(value) == 1);
+        break;
+    }
     return true;
 }
 #endif
 
+
+// Built-in handlers that do not set a configuration value, or if they do they set multiple values.
+// {key, reboot, wifiChanged, value, fn_to_call}
+static configSetting setGDOhandlers[] PROGMEM = {
+    {"resetDoor", true, false, 0, helperResetDoor},
+    {"garageLightOn", false, false, 0, helperGarageLightOn},
+    {"garageDoorState", false, false, 0, helperGarageDoorState},
+#ifdef USE_GDOLIB
+    {"ttcHold", false, false, 0, helperTTChold},
+#endif
+    {"garageLockState", false, false, 0, helperGarageLockState},
+    {"credentials", false, false, 0, helperCredentials}, // parse out wwwUsername and credentials
+    {"updateUnderway", false, false, 0, helperUpdateUnderway},
+    {"factoryReset", true, false, 0, helperFactoryReset},
+#ifdef RATGDO32_DISCO
+    {"assistLaser", false, false, 0, helperAssistLaser},
+#endif
+};
+static const size_t nGDOhandlers = sizeof(setGDOhandlers) / sizeof(setGDOhandlers[0]);
+
+configSetting *findGDOhandler(const char *key)
+{
+    // Keeping things simple with a linear search, since the number of gdoHandlers is small and
+    // the array cannot be assumed to be sorted. We are avoiding C++ std::map to reduce memory use.
+    configSetting *p = setGDOhandlers;
+    for (size_t i = 0; i < nGDOhandlers; ++i, ++p)
+    {
+        if (strcmp_P(key, p->key) == 0)
+        {
+            return p;
+        }
+    }
+    return nullptr;
+};
+
 void handle_setgdo()
 {
-    // Build-in handlers that do not set a configuration value, or if they do they set multiple values.
-    // key, {reboot, wifiChanged, value, fn to call}
-    static const std::unordered_map<std::string, configSetting> setGDOhandlers = {
-        {PSTR("resetDoor"), {true, false, 0, helperResetDoor}},
-        {PSTR("garageLightOn"), {false, false, 0, helperGarageLightOn}},
-        {PSTR("garageDoorState"), {false, false, 0, helperGarageDoorState}},
-        {PSTR("garageLockState"), {false, false, 0, helperGarageLockState}},
-#ifdef USE_GDOLIB
-        {PSTR("ttcHold"), {false, false, 0, helperTTChold}},
-#endif
-        {PSTR("credentials"), {false, false, 0, helperCredentials}}, // parse out wwwUsername and credentials
-        {PSTR("updateUnderway"), {false, false, 0, helperUpdateUnderway}},
-        {PSTR("factoryReset"), {true, false, 0, helperFactoryReset}},
-#ifdef RATGDO32_DISCO
-        {PSTR("assistLaser"), {false, false, 0, helperAssistLaser}},
-#endif
-    };
     bool reboot = false;
     bool error = false;
     bool wifiChanged = false;
     bool saveSettings = false;
-    configSetting actions;
+    bool resetStreams = false;
 
     if (!((server.args() == 1) && (server.argName(0) == cfg_timeZone)))
     {
-        // We will allow setting of time zone without authentication
-        AUTHENTICATE();
+        // Existing timezone-only requests are allowed without authenticating.
+        if (!requestAuthenticated())
+            return;
     }
 
     // Loop over all the GDO settings passed in...
     for (int i = 0; i < server.args(); i++)
     {
         std::string key(server.argName(i).c_str());
+        if (key == "credentials" || key == cfg_wwwCredentials || key == cfg_wwwUsername ||
+            key == cfg_passwordRequired || key == cfg_protectSensitive)
+            resetStreams = true;
         std::string value(server.arg(i).c_str());
-
-        if (setGDOhandlers.count(key))
+        configSetting *setting;
+        if (nullptr != (setting = findGDOhandler(key.c_str())))
         {
             if (key == "credentials")
                 ESP_LOGI(TAG, "Call SetGDO handler for Key: %s", key.c_str());
             else
                 ESP_LOGI(TAG, "Call SetGDO handler for Key: %s, Value: %s", key.c_str(), value.c_str());
-            actions = setGDOhandlers.at(key);
-            if (actions.fn)
+            if (setting->fn)
             {
-                error = error || !actions.fn(key, value.c_str(), &actions);
+                error = error || !setting->fn(key, value.c_str(), const_cast<configSetting *>(setting));
             }
-            reboot = reboot || actions.reboot;
-            wifiChanged = wifiChanged || actions.wifiChanged;
+            reboot = reboot || setting->reboot;
+            wifiChanged = wifiChanged || setting->wifiChanged;
         }
-        else if (userConfig->contains(key))
+        else if (nullptr != (setting = userConfig->getDetail(key)))
         {
-            ESP_LOGI(TAG, "Configuration set for Key: %s, Value: %s", key.c_str(), value.c_str());
-            actions = userConfig->getDetail(key);
-            if (actions.fn)
+            ESP_LOGI(TAG, "Set configuration for key: %s", key.c_str());
+            if (setting->fn)
             {
                 // Value will be set within called function
-                error = error || !actions.fn(key, value.c_str(), &actions);
+                error = error || !setting->fn(key, value.c_str(), const_cast<configSetting *>(setting));
             }
             else
             {
                 // No function to call, set value directly.
                 userConfig->set(key, value.c_str());
             }
-            reboot = reboot || actions.reboot;
-            wifiChanged = wifiChanged || actions.wifiChanged;
+            reboot = reboot || setting->reboot;
+            wifiChanged = wifiChanged || setting->wifiChanged;
             saveSettings = true;
         }
         else
         {
-            ESP_LOGW(TAG, "Invalid Key: %s, Value: %s (F)", key.c_str(), value.c_str());
+            ESP_LOGW(TAG, "Invalid configuration key: %s", key.c_str());
             error = true;
         }
         YIELD(); // Yield while looping over all received settings, just-in-case!
@@ -1261,6 +1633,17 @@ void handle_setgdo()
             break;
     }
 
+    if (resetStreams)
+    {
+        protectSensitive = userConfig->getPasswordRequired() && userConfig->getProtectSensitive();
+        // A change of credentials or policy invalidates previously granted access.
+        {
+            SSELock lock;
+            for (auto &stream : subscription)
+                removeSSEsubscription(&stream);
+        }
+        add_dynamic_mdns();
+    }
     ESP_LOGV(TAG, "SetGDO Complete");
 
     if (error)
@@ -1294,11 +1677,17 @@ void handle_setgdo()
 
 void removeSSEsubscription(SSESubscription *s)
 {
+    if (s->clientIP == IPAddress(INADDR_NONE))
+        return; // Already removed
     if (subscriptionCount > 0)
         subscriptionCount--; // Prevent negative count
+    if (firmwareUpdateSub == s)
+        firmwareUpdateSub = nullptr;
     s->heartbeatTimer.detach();
     ESP_LOGD(TAG, "Remove SSE subscription. Total subscribed: %d", subscriptionCount);
     s->client.stop();
+    s->authorized = false;
+    s->logViewer = false;
     s->clientIP = INADDR_NONE;
     s->clientUUID.clear();
     s->SSEconnected = false;
@@ -1331,50 +1720,70 @@ void SSEheartbeat(SSESubscription *s)
     if (s->client.connected())
     {
         static int8_t lastRSSI = 0;
-        static char *json = loop_json;
-        TAKE_MUTEX();
+        static char *json = status_json;
+        const bool includeSensitive = !protectSensitive || s->authorized;
+
         JSON_START(json);
-        JSON_ADD_INT("upTime", _millis());
-        JSON_ADD_INT("freeHeap", free_heap);
-        JSON_ADD_INT("minHeap", min_heap);
-        // TODO monitor stack... JSON_ADD_INT("minStack", ESP.getFreeContStack());
+        JSON_ADD_INT(status_upTime, _millis());
+        JSON_ADD_INT(status_freeHeap, free_heap);
+        JSON_ADD_INT(status_minHeap, min_heap);
+#ifndef ESP8266
+        JSON_ADD_INT(status_maxAllocHeap, max_alloc_heap);
+        JSON_ADD_INT(status_minStack, static_cast<uint32_t>(uxTaskGetStackHighWaterMark(nullptr)));
+        if (homespanTask != nullptr)
+        {
+            JSON_ADD_INT(status_minHomeSpanStack, static_cast<uint32_t>(uxTaskGetStackHighWaterMark(homespanTask)));
+        }
+#else
+        JSON_ADD_INT(status_minStack, ESP.getFreeContStack());
+#endif
 #ifdef RATGDO32_DISCO
         static int32_t lastVehicleDistance = 0;
-        if (garage_door.has_distance_sensor && (lastVehicleDistance != vehicleDistance))
+        if (includeSensitive && garage_door.has_distance_sensor && (lastVehicleDistance != vehicleDistance))
         {
             lastVehicleDistance = vehicleDistance;
-            JSON_ADD_INT("vehicleDist", (uint32_t)vehicleDistance);
+            JSON_ADD_INT(status_vehicleDist, (uint32_t)vehicleDistance);
         }
 #endif
         if (lastRSSI != WiFi.RSSI())
         {
             lastRSSI = WiFi.RSSI();
-            JSON_ADD_STR("wifiRSSI", (std::to_string(lastRSSI) + " dBm, Channel " + std::to_string(WiFi.channel())).c_str());
+            JSON_ADD_STR(status_wifiRSSI, (std::to_string(lastRSSI) + " dBm, Channel " + std::to_string(WiFi.channel())).c_str());
         }
 #ifdef ESP8266
         static int lastClientCount = 0;
         if (arduino_homekit_get_running_server() && arduino_homekit_get_running_server()->nfds != lastClientCount)
         {
             lastClientCount = arduino_homekit_get_running_server()->nfds;
-            JSON_ADD_INT("clients", lastClientCount);
+            JSON_ADD_INT(status_clients, lastClientCount);
         }
 #endif
         JSON_END();
         JSON_REMOVE_NL(json);
-        // retry needed to before event:
-        snprintf_P(writeBuffer, sizeof(writeBuffer), PSTR("event: message\ndata: %s\n\n"), json);
-        if (!clientWrite(s->client, writeBuffer) && ++s->SSEskipCount >= SSE_MAX_SKIPS)
-        {
-            ESP_LOGW(TAG, "Client %s (%s) not draining heartbeat, remove SSE subscription", s->clientIP.toString().c_str(), s->clientUUID.c_str());
-            removeSSEsubscription(s);
-        }
-        GIVE_MUTEX();
-        YIELD();
+        sendSSEEvent(s->client, "message", json);
     }
     else
     {
         ESP_LOGD(TAG, "Client %s (%s) not listening (heartbeat), remove SSE subscription", s->clientIP.toString().c_str(), s->clientUUID.c_str());
         removeSSEsubscription(s);
+    }
+}
+
+// Called from the main loop, and during a firmware upload, which runs inside
+// a single handleClient() call.
+static void sendSSEHeartbeats()
+{
+    for (uint32_t i = 0; i < SSE_MAX_CHANNELS; i++)
+    {
+        if (!subscription[i].heartbeatDue)
+            continue;
+        subscription[i].heartbeatDue = false;
+        TAKE_MUTEX();
+        {
+            SSELock lock;
+            SSEheartbeat(&subscription[i]);
+        }
+        GIVE_MUTEX();
         YIELD();
     }
 }
@@ -1388,42 +1797,33 @@ void SSEHandler(uint32_t channel)
         return;
     }
 
+    SSELock lock;
     SSESubscription &s = subscription[channel];
-    s.client = server.client(); // capture SSE server client connection
-    if (s.clientUUID != server.arg(0))
+    if (server.arg(0).isEmpty() || s.clientUUID != server.arg(0) ||
+        !(s.clientIP == server.client().remoteIP()) || s.SSEconnected)
     {
-        ESP_LOGE(TAG, "Client %s (%s) tries to listen for SSE but not subscribed", s.client.remoteIP().toString().c_str(), server.arg(0).c_str());
+        ESP_LOGE(TAG, "Client %s (%s) tries to listen for SSE but not subscribed", server.client().remoteIP().toString().c_str(), server.arg(0).c_str());
         return handle_notfound();
     }
+    s.client = server.client(); // capture SSE server client connection
     s.client.setNoDelay(true);
     s.client.setTimeout(CLIENT_WRITE_TIMEOUT);       // default is 5000ms which is way too long (Watchdog will fire)
     server.setContentLength(CONTENT_LENGTH_UNKNOWN); // the payload can go on forever
     server.sendContent_P(PSTR("HTTP/1.1 200 OK\nContent-Type: text/event-stream;\nConnection: keep-alive\nCache-Control: no-cache\nAccess-Control-Allow-Origin: *\n\n"));
     s.SSEconnected = true;
     s.SSEfailCount = 0;
-    s.SSEskipCount = 0;
     if (s.heartbeatInterval)
     {
+        // Runs on the timer task, so only flag it for sendSSEHeartbeats().
         s.heartbeatTimer.attach_ms(s.heartbeatInterval * 1000, [&s]
-                                   {
-#ifdef ESP8266
-                                       schedule_recurrent_function_us([&s]()
-                                                                      {
-                                                                          SSEheartbeat(&s);
-                                                                          return false; // run the fn only once
-                                                                      },
-                                                                      0); // zero micro seconds (run asap)
-#else
-                                       SSEheartbeat(&s);
-                                       return;
-#endif
-                                   });
+                                   { s.heartbeatDue = true; });
     }
     ESP_LOGD(TAG, "Client %s (%s) listening for SSE events on channel %d", s.client.remoteIP().toString().c_str(), s.clientUUID.c_str(), channel);
 }
 
 void handle_subscribe()
 {
+    SSELock lock;
     uint32_t channel;
     IPAddress clientIP = server.client().remoteIP(); // get IP address of client
     std::string SSEurl = restEvents;
@@ -1454,7 +1854,7 @@ void handle_subscribe()
     }
 
     // find the UUID and whether client wants to receive log messages and setting a heartbeat interval time
-    int id = 0;
+    int id = -1;
     bool logViewer = false;
     int heartbeatIntervalArgIdx = -1;
     for (int i = 0; i < server.args(); i++)
@@ -1465,6 +1865,12 @@ void handle_subscribe()
             logViewer = true;
         else if (server.argName(i).equals("heartbeat"))
             heartbeatIntervalArgIdx = i;
+    }
+    if (id < 0 || server.arg(id).isEmpty())
+    {
+        ESP_LOGE(TAG, "Sending %s, for: %s", response400missing, server.uri().c_str());
+        server.send_P(400, type_txt, response400missing);
+        return;
     }
 
     // check if we already have a subscription for this UUID
@@ -1496,11 +1902,6 @@ void handle_subscribe()
         for (channel = 0; channel < SSE_MAX_CHANNELS; channel++)
             if (subscription[channel].clientIP == IPAddress(INADDR_NONE))
                 break;
-
-        if (channel < SSE_MAX_CHANNELS)
-        {
-            subscriptionCount++;
-        }
     }
 
     // Check if we found a free slot
@@ -1518,6 +1919,13 @@ void handle_subscribe()
         ESP_LOGE(TAG, "Invalid client for SSE subscription");
         server.send(400, type_txt, "Invalid client connection");
         return;
+    }
+
+    if (logViewer)
+    {
+        ESP_LOGD(TAG, "Require authentication when subscribing to log messages");
+        if (!requestAuthenticated())
+            return;
     }
 
     // validate optional heartbeat interval
@@ -1539,15 +1947,21 @@ void handle_subscribe()
         }
     }
 
+    // Count only after the slot is validated and about to be assigned
+    if (!foundExisting)
+        subscriptionCount++;
+
     // Safe assignment with validation
     subscription[channel].clientIP = clientIP;
     subscription[channel].client = client;
     subscription[channel].heartbeatTimer = Ticker();
+    subscription[channel].heartbeatDue = false;
     subscription[channel].SSEconnected = false;
     subscription[channel].SSEfailCount = 0;
-    subscription[channel].SSEskipCount = 0;
     subscription[channel].clientUUID = server.arg(id);
     subscription[channel].logViewer = logViewer;
+    // Log subscriptions passed requestAuthenticated() above.
+    subscription[channel].authorized = logViewer || (protectSensitive && isAuthenticated());
     subscription[channel].heartbeatInterval = heartbeatInterval;
 
     SSEurl += std::to_string(channel);
@@ -1558,18 +1972,24 @@ void handle_subscribe()
 
 void handle_crashlog()
 {
+    if (!requestAuthenticated())
+        return;
     server.client().print(response200);
     ratgdoLogger->printCrashLog(server.client());
 }
 
 void handle_showlog()
 {
+    if (!requestAuthenticated())
+        return;
     server.client().print(response200);
     ratgdoLogger->printMessageLog(server.client());
 }
 
 void handle_showrebootlog()
 {
+    if (!requestAuthenticated())
+        return;
     server.client().print(response200);
 #ifdef ESP8266
     File file = LittleFS.open(REBOOT_LOG_MSG_FILE, "r");
@@ -1582,10 +2002,16 @@ void handle_showrebootlog()
 
 void handle_clearcrashlog()
 {
-    AUTHENTICATE();
+    if (!requestAuthenticated())
+        return;
     ESP_LOGI(TAG, "Clear saved crash log");
     ratgdoLogger->clearCrashLog();
     server.send_P(200, type_txt, PSTR("Crash log cleared\n"));
+}
+
+void handle_healthcheck()
+{
+    server.send(200, type_txt, "OK");
 }
 
 #ifdef CRASH_DEBUG
@@ -1622,52 +2048,33 @@ void SSEBroadcastState(const char *data, BroadcastType type)
     if (subscriptionCount == 0)
         return;
 
+    // A log line can come from any task, and the logger holds its own lock,
+    // so it never waits. It is skipped in the log viewer if SSE is busy.
+    SSELock lock(type != LOG_MESSAGE);
+    if (!lock)
+        return;
+
     for (uint32_t i = 0; i < SSE_MAX_CHANNELS; i++)
     {
-        YIELD(); // yield between each SSE client
+#ifdef ESP8266
+        YIELD(); // yield between each SSE client (ESP8266 writes can wait)
+#endif
         if (subscription[i].SSEconnected)
         {
             if (subscription[i].client.connected())
             {
-                const char *event;
                 if (type == LOG_MESSAGE)
                 {
-                    if (!subscription[i].logViewer)
-                        continue;
-                    event = "logger";
+                    if (subscription[i].logViewer && subscription[i].authorized)
+                        sendSSEEvent(subscription[i].client, "logger", data, true);
                 }
-                else if (type == RATGDO_STATUS)
-                {
-                    event = "message";
-                }
-                else
-                {
-                    continue;
-                }
-
-                // Truncates if too long to fit; never allocates
-                int len = snprintf_P(writeBuffer, sizeof(writeBuffer), PSTR("event: %s\ndata: %s\n\n"), event, data);
-                if (len >= (int)sizeof(writeBuffer))
-                    len = sizeof(writeBuffer) - 1;
-
-                // Skip a client whose socket can't accept data right now rather than block on it.
-                if (!clientWritable(subscription[i].client))
-                {
-                    if (++subscription[i].SSEskipCount >= SSE_MAX_SKIPS)
-                    {
-                        ESP_LOGW(TAG, "Client %s (%s) not draining SSE data, remove SSE subscription", subscription[i].clientIP.toString().c_str(), subscription[i].clientUUID.c_str());
-                        removeSSEsubscription(&subscription[i]);
-                    }
-                    continue;
-                }
-                subscription[i].SSEskipCount = 0;
-                if (type == RATGDO_STATUS)
+                else if (type == RATGDO_STATUS && (!protectSensitive || subscription[i].authorized))
                 {
                     ESP_LOGV(TAG, "Client %s (%s) send status SSE on channel %d, data: %s",
                              IPAddress(subscription[i].clientIP).toString().c_str(),
                              subscription[i].clientUUID.c_str(), i, data);
+                    sendSSEEvent(subscription[i].client, "message", data, subscription[i].logViewer);
                 }
-                clientWrite(subscription[i].client, writeBuffer);
             }
             else
             {
@@ -1696,7 +2103,8 @@ void handle_update()
 
     server.sendHeader(F("Access-Control-Allow-Headers"), "*");
     server.sendHeader(F("Access-Control-Allow-Origin"), "*");
-    AUTHENTICATE();
+    if (!requestAuthenticated())
+        return;
 
     server.client().setNoDelay(true);
     if (!verify && Update.hasError())
@@ -1716,7 +2124,8 @@ void handle_update()
     if (server.args() > 0)
     {
         firmwareUpdateSub = NULL;
-        // Don't reboot, user/client must explicitly request reboot.
+        // The client normally requests reboot after this response. A bounded
+        // fallback also restores services if that client disappears.
         server.send_P(200, type_txt, PSTR("Upload Success.\n"));
     }
     else
@@ -1739,33 +2148,38 @@ void handle_firmware_upload()
     HTTPUpload &upload = server.upload();
     static bool verify = false;
     static size_t size = 0;
-    static const char *md5 = NULL;
+#ifdef ESP32
+    // Use the same mutex as homeSpanPAUSE, retaining it across upload callbacks.
+    static std::shared_lock<std::shared_mutex> homekitUpdateLock(homeSpan.getMutex(), std::defer_lock);
+#endif
+
+    if (upload.status == UPLOAD_FILE_WRITE)
+        sendSSEHeartbeats(); // web_loop() doesn't run until the upload ends
 
     if (upload.status == UPLOAD_FILE_START)
     {
         _updaterError.clear();
-
-#ifdef ESP8266
-        _authenticatedUpdate = !userConfig->getPasswordRequired() || server.authenticateDigest(userConfig->getwwwUsername(), userConfig->getwwwCredentials());
-#else
-        _authenticatedUpdate = !userConfig->getPasswordRequired() || server.authenticate(ratgdoAuthenticate);
-#endif
+        _authenticatedUpdate = !userConfig->getPasswordRequired() || requestAuthenticated();
         if (!_authenticatedUpdate)
         {
             ESP_LOGE(TAG, "Unauthenticated Update");
             return;
         }
+        // Never reboot in the middle of a transfer/verification. Keep an
+        // existing recovery deadline armed until a terminal callback, so a
+        // rejected retry cannot permanently cancel recovery.
         ESP_LOGI(TAG, "Update: %s", upload.filename.c_str());
         verify = !strcmp(server.arg("action").c_str(), "verify");
         size = atoi(server.arg("size").c_str());
-        md5 = server.arg("md5").c_str();
 
         // We are updating.  If size and MD5 provided, save them
         firmwareSize = size;
-        if (strlen(md5) > 0)
-            strlcpy(firmwareMD5, md5, sizeof(firmwareMD5));
+        // On ESP32 arg() returns a temporary String, so copy before it is destroyed.
+        if (server.arg("md5").length() > 0)
+            strlcpy(firmwareMD5, server.arg("md5").c_str(), sizeof(firmwareMD5));
 
         uint32_t maxSketchSpace = (ESP.getFreeSketchSpace() - 0x1000) & 0xFFFFF000;
+        otaUploadActive = true;
         ESP_LOGI(TAG, "Available space for upload: %lu", maxSketchSpace);
         ESP_LOGI(TAG, "Firmware size: %s", (firmwareSize > 0) ? std::to_string(firmwareSize).c_str() : "Unknown");
         ESP_LOGI(TAG, "Flash chip speed %d MHz", ESP.getFlashChipSpeed() / 1000000);
@@ -1781,10 +2195,17 @@ void handle_firmware_upload()
         }
         else if (!verify)
         {
+#ifdef ESP32
+            // Pause at HomeSpan's own polling boundary; retain the task and its locks.
+            if (!homekitUpdateLock.owns_lock())
+                homekitUpdateLock.lock();
+#endif
             // Close services so we don't have to handle network traffic during update
             // Only if not verifying as either will have been shutdown on immediately prior upload, or we
             // just want to verify without disrupting operation of the HomeKit service.
             ESP_LOGI(TAG, "Shutdown HomeKit and GDO communications");
+
+            otaServicesStopped = true;
 
             // Service loop has things like reboot after X days, homekit notifications, etc. that we don't want during OTA
             suspend_service_loop = true;
@@ -1797,9 +2218,6 @@ void handle_firmware_upload()
             // Shutdown HomeKit
             homekit_setup_done = false;
             arduino_homekit_close();
-#else
-            // Shutdown HomeSpan server
-            vTaskDelete(homeSpan.getAutoPollTask());
 #endif
         }
 
@@ -1835,18 +2253,20 @@ void handle_firmware_upload()
                 ESP_LOGI(TAG, "%s progress: %d", verify ? "Verify" : "Update", uploadPercent);
                 nextPrintPercent += 5;
                 // Report percentage to browser client if it is listening
-                if (firmwareUpdateSub && firmwareUpdateSub->client.connected())
+                TAKE_MUTEX();
                 {
-                    static char *json = loop_json;
-                    TAKE_MUTEX();
-                    JSON_START(json);
-                    JSON_ADD_INT("uploadPercent", uploadPercent);
-                    JSON_END();
-                    JSON_REMOVE_NL(json);
-                    snprintf_P(writeBuffer, sizeof(writeBuffer), PSTR("event: uploadStatus\ndata: %s\n\n"), json);
-                    clientWrite(firmwareUpdateSub->client, writeBuffer);
-                    GIVE_MUTEX();
+                    SSELock lock;
+                    if (firmwareUpdateSub && firmwareUpdateSub->client.connected())
+                    {
+                        static char *json = status_json;
+                        JSON_START(json);
+                        JSON_ADD_INT(status_uploadPercent, uploadPercent);
+                        JSON_END();
+                        JSON_REMOVE_NL(json);
+                        sendSSEEvent(firmwareUpdateSub->client, "uploadStatus", json);
+                    }
                 }
+                GIVE_MUTEX();
             }
         }
         if (!verify)
@@ -1878,5 +2298,22 @@ void handle_firmware_upload()
             Update.end();
         ESP_LOGI(TAG, "%s was aborted", verify ? "Verify" : "Update");
         firmwareUpdateSub = NULL;
+    }
+#ifdef ESP32
+    // Release polling after success, write/authentication errors, or disconnect.
+    if ((upload.status == UPLOAD_FILE_END || upload.status == UPLOAD_FILE_ABORTED) &&
+        homekitUpdateLock.owns_lock())
+        homekitUpdateLock.unlock();
+#endif
+    if (upload.status == UPLOAD_FILE_END || upload.status == UPLOAD_FILE_ABORTED)
+    {
+        otaUploadActive = false;
+        if (_authenticatedUpdate && otaServicesStopped)
+        {
+            const bool failed = upload.status == UPLOAD_FILE_ABORTED || _updaterError.length();
+            otaRecoveryStart = _millis();
+            otaRecoveryDelay = failed ? OTA_FAILURE_RESTART_MS : OTA_STAGED_RESTART_MS;
+            otaRecoveryPending = true;
+        }
     }
 }
