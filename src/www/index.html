@@ -131,6 +131,10 @@
           <input type="button" value="Firmware Update" style="width: 28%;" onclick="showUpdateDialog()">
           <input type="button" id="unpair" value="Reset HomeKit" style="width: 28%;" onclick="unpairRATGDO()">
         </div>
+        <div id="guestStatus" style="display:none; text-align:center;">
+          <input type="button" value="Sign in to see door and sensor status" onclick="checkAuth()">
+        </div>
+        <div id="doorStatus" hidden>
         <div class="fullwidth">
           <table style="table-layout: fixed; width: 100%;">
             <colgroup>
@@ -214,6 +218,7 @@
           <input type="button" id="laserButton" value="Laser On" style="display:none; width: 23%;"
             onclick="setGDO('assistLaser', (event.target.value === 'Laser On') ? '1' : '0');">
         </div>
+        </div>
       </div>
       <!-- Settings section of page ------------------------------------------------------------------>
       <div id="settings-page" style="display: none; padding-left: 0px; padding-right: 0px;">
@@ -266,8 +271,15 @@
               <tr>
                 <td class="label">Require Password:</td>
                 <td>
-                  <input type="checkbox" id="pwreq" name="pwreq" value="no">
+                  <input type="checkbox" id="pwreq" name="pwreq" value="no" onchange="toggleProtectSensitive()">
                   <span style="font-size: 0.8em;">default: admin/password</span>
+                </td>
+              </tr>
+              <tr>
+                <td></td>
+                <td>
+                  <input type="checkbox" id="protectSensitive" name="protectSensitive" disabled>
+                  <label for="protectSensitive">Require sign-in to see door and sensor status</label>
                 </td>
               </tr>
               <tr>

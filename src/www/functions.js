@@ -170,6 +170,10 @@ function toggleHardwiredBypassRow() {
     checkbox.disabled = !enabled;
 }
 
+function toggleProtectSensitive() {
+    document.getElementById("protectSensitive").disabled = !document.getElementById("pwreq").checked;
+}
+
 // enable laser
 function enableLaser(value) {
     document.getElementById('laserHomeKit').disabled = !value;
@@ -315,7 +319,7 @@ function showTemperature() {
     const unit = getTempUnit();
     const sel = document.getElementById(unit === "F" ? "tempFormatF" : "tempFormatC");
     if (sel) sel.checked = true;
-    if (!el || c === undefined) return;
+    if (!el || !Number.isFinite(c)) return;
     el.innerHTML = (unit === "F" ? c * 9 / 5 + 32 : c).toFixed(1) + "&deg;" + unit;
 }
 
@@ -378,7 +382,7 @@ function renderGDOSecurityType() {
 // Show or hide the warning about GDO's built-in automatic close timer
 function showTTCwarning(TTCvalue, TTCremaining, TTChold) {
     // built-in automatic close only exists on Sec+ 2.0, otherwise the software Door Close Delay is used
-    if (TTCvalue == 0 || effectiveGDOSecurityType() != 2) {
+    if (serverStatus.includeSensitive === false || TTCvalue == 0 || effectiveGDOSecurityType() != 2) {
         // built-in automatic close is off, hide the warning
         updateBuiltInLabel(0);
         document.getElementById("autoCloseWarning").style.display = "none";
@@ -422,19 +426,50 @@ function showTTCwarning(TTCvalue, TTCremaining, TTChold) {
     }
 }
 
+// The server omits private fields entirely when a protected stream becomes public.
+// Clear the last authenticated reading in addition to hiding its controls.
+function setStatusAccess(allowed) {
+    document.getElementById("doorStatus").hidden = !allowed;
+    document.getElementById("guestStatus").style.display = allowed ? "none" : "";
+    for (const button of ["lightButton", "lockButton", "doorButton", "laserButton", "ttcHoldButton"]) {
+        document.getElementById(button).disabled = !allowed;
+    }
+    if (!allowed) {
+        if (typeof showMainpage === "function") showMainpage();
+        document.getElementById("autoCloseWarning").style.display = "none";
+        document.getElementById("ttcActive").style.display = "none";
+        document.getElementById("dht22Row").style.display = "none";
+        document.getElementById("vehicleRow").style.display = "none";
+        document.getElementById("qr-svg").style.display = "none";
+        document.getElementById("qrcode").style.display = "none";
+        document.getElementById("qr-svg").replaceChildren();
+        document.getElementById("vehicleDistInch").textContent = "";
+        delete serverStatus.qrPayload;
+        delete serverStatus.assistLaser;
+        for (const key of ["TemperatureRead", "HumidityRead", "vehicleDist", "vehicleStatus",
+            "doorUpdateAt", "doorOpenAt", "doorCloseAt", "garageDoorState", "garageMotion", "garageLightOn",
+            "garageLockState", "garageObstructed", "openDuration", "closeDuration", "openingsCount", "ttcActive"]) {
+            delete serverStatus[key];
+            const field = document.getElementById(key);
+            if (field) field.textContent = "";
+        }
+    }
+}
+
 // Update all elements on HTML page to reflect status
 function setElementsFromStatus(status) {
     // If this is called because we are loading the page then status will contain every serverStatus setting.
     // However if this is called because server is notifying us of a status change, then the object contains
     // only those values that have changed. upTime value will always be included, but that is the only one.
     let date = new Date();
+    const includeSensitive = status.includeSensitive ?? serverStatus.includeSensitive ?? true;
     if (status.timeZone) {
         // Do timezone first, as some other values depend on this
         // for correct time calculation / display.
         let i = status.timeZone.indexOf(';');
         if (i < 0) {
             // No semicolon so POSIX time zone info is missing, tell server the time zone (async);
-            setServerTimeZone(status.timeZone);
+            if (includeSensitive) setServerTimeZone(status.timeZone);
             tzOptions.timeZone = status.timeZone;
         }
         else {
@@ -485,17 +520,24 @@ function setElementsFromStatus(status) {
                 document.getElementById("sec1emulation").style.display = (value == true) ? "" : "none";
                 break;
             case "deviceName":
-                document.getElementById(key).innerHTML = value;
+                document.getElementById(key).textContent = value;
                 document.title = value;
                 document.getElementById("newDeviceName").placeholder = value;
                 let mdnsName = makeRfc952(value) + ".local";
-                document.getElementById("mdnsName").innerHTML = mdnsName;
+                document.getElementById("mdnsName").textContent = mdnsName;
                 break;
             case "userName":
-                document.getElementById("newUserName").placeholder = value;
+                document.getElementById("newUserName").placeholder = includeSensitive ? value : "";
                 break;
             case "passwordRequired":
                 document.getElementById("pwreq").checked = value;
+                toggleProtectSensitive();
+                break;
+            case "protectSensitive":
+                document.getElementById(key).checked = value;
+                toggleProtectSensitive();
+                break;
+            case "includeSensitive":
                 break;
             case "LEDidle":
                 document.getElementById("LEDidle0").checked = (value == 0) ? true : false;
@@ -565,8 +607,9 @@ function setElementsFromStatus(status) {
                 document.getElementById("vehicleThresholdInch").innerHTML = Math.round(value / .254) / 10;
                 break;
             case "vehicleDist":
-                document.getElementById(key).innerHTML = value;
-                document.getElementById("vehicleDistInch").innerHTML = Math.round(value / .254) / 10;
+                if (!includeSensitive) break;
+                document.getElementById(key).textContent = value;
+                document.getElementById("vehicleDistInch").textContent = Math.round(value / .254) / 10;
                 break;
             case "laserEnabled":
                 document.getElementById(key).checked = value;
@@ -724,12 +767,14 @@ function setElementsFromStatus(status) {
                 // Ignore (handled before switch statement)
                 break;
             case "doorUpdateAt":
+                if (!includeSensitive) break;
                 date.setTime(Date.now() - value);
                 // if value equals upTime then server does not know last door update time
                 document.getElementById(key).innerHTML = (status.upTime == value) ? "Unknown" : date.toLocaleString(tzFormat, tzOptions);
                 break;
             case "doorOpenAt":
             case "doorCloseAt":
+                if (!includeSensitive) break;
                 date.setTime(Date.now() - value);
                 // if value equals upTime then server does not know last door open/close time
                 document.getElementById(key).innerHTML = (status.upTime == value) ? "" : date.toLocaleString(tzFormat, tzOptions);
@@ -746,7 +791,8 @@ function setElementsFromStatus(status) {
                 document.getElementById("lightButton").value = (value == false) ? "Light On" : "Light Off";
                 break;
             case "garageDoorState":
-                document.getElementById(key).innerHTML = capitalizeFirstLetter(value);
+                if (!includeSensitive) break;
+                document.getElementById(key).textContent = capitalizeFirstLetter(value);
                 // We have to use global serverStatus rather than local status, as local one only contains values
                 // to be updated... which may not include ttcActive
                 if (serverStatus.ttcActive) {
@@ -756,7 +802,8 @@ function setElementsFromStatus(status) {
                 }
                 break;
             case "garageLockState":
-                document.getElementById(key).innerHTML = capitalizeFirstLetter(value);
+                if (!includeSensitive) break;
+                document.getElementById(key).textContent = capitalizeFirstLetter(value);
                 document.getElementById("lockButton").value = (value == "Enabled") ? "Disable Remotes" : "Enable Remotes";
                 break;
             case "garageObstructed":
@@ -764,6 +811,7 @@ function setElementsFromStatus(status) {
                 document.getElementById(key).innerHTML = capitalizeFirstLetter(value);
                 break;
             case "ttcActive":
+                if (!includeSensitive) break;
                 if (value) {
                     document.getElementById("garageDoorState").innerHTML = "Closing";
                     document.getElementById(key).innerHTML = `&nbsp;in&nbsp;${value}`;
@@ -795,7 +843,7 @@ function setElementsFromStatus(status) {
                 document.getElementById(key).innerHTML = value;
                 break;
             case "qrPayload":
-                showQrCode(value);
+                if (includeSensitive) showQrCode(value);
                 break;
             case "batteryState":
                 document.getElementById("secPlus2Row").style.display = "table-row";
@@ -809,10 +857,12 @@ function setElementsFromStatus(status) {
                 break;
 
             case "TemperatureRead":
+                if (!includeSensitive || !Number.isFinite(value)) break;
                 document.getElementById("dht22Row").style.display = "table-row";
                 showTemperature();
                 break;
             case "HumidityRead":
+                if (!includeSensitive || !Number.isFinite(value)) break;
                 document.getElementById("dht22Row").style.display = "table-row";
                 document.getElementById(key).innerHTML = value.toFixed(1) + "%";
                 break;
@@ -842,6 +892,9 @@ function setElementsFromStatus(status) {
                     console.warn(`Server sent unrecognized status: ${key} : ${value}`);
                 }
         }
+    }
+    if ("passwordRequired" in status || "protectSensitive" in status || (!includeSensitive && "includeSensitive" in status)) {
+        setStatusAccess(includeSensitive);
     }
 }
 
@@ -881,7 +934,7 @@ async function checkStatus() {
                     console.log("Received status");
                 } catch (error) {
                     console.error(`Error parsing status JSON: ${error}`);
-                    console.log(`Status text: ${text}`);
+                    throw error;
                 }
                 serverStatus = { ...serverStatus, ...setGDOcmds }; // merge-in setGDO command constants
                 // Add letter 'v' to front of returned firmware version.
@@ -1434,6 +1487,7 @@ async function saveSettings() {
         : (document.getElementById("gdosecauto").checked) ? '5' : '3';
     const pwReq = (document.getElementById("pwreq").checked) ? '1' : '0';
 
+    const protectSensitive = (pwReq === "1" && document.getElementById("protectSensitive").checked) ? "1" : "0";
     const motionTriggers = getMotionTriggers();
     let occupancyDuration = Math.max(parseInt(document.getElementById("occupancyDuration").value), 0);
     if (isNaN(occupancyDuration)) occupancyDuration = 0;
@@ -1515,6 +1569,7 @@ async function saveSettings() {
 
     const reboot = await setGDO("GDOSecurityType", gdoSec,
         "passwordRequired", pwReq,
+        "protectSensitive", protectSensitive,
         "rebootSeconds", (rebootHours * 60 * 60),
         "deviceName", newDeviceName,
         "wifiPhyMode", wifiPhyMode,
