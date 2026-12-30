@@ -16,6 +16,8 @@
 
 #include <Arduino.h>
 #include <IPAddress.h>
+#include "serial_console.h"
+extern SerialConsoleState serialConsole;
 #ifdef ESP8266
 #include <LittleFS.h>
 #include "EspSaveCrash.h"
@@ -37,9 +39,7 @@
 // On ESP32 we save reboot and crash logs in RTC noinit memory, which is approx 8KB,
 // But we have two of them and some other things so..
 #define LOG_SAVE_BUFFER_SIZE (512 * 7)
-// But we have way more regular RAM for volatile log buffer. 16KB allows us to keep
-// all logs from startup until a point where user can request a copy of the log.
-#define LOG_BUFFER_SIZE (1024 * 16)
+#define LOG_BUFFER_SIZE (1024 * 12)
 #endif
 
 #define LINE_BUFFER_SIZE 256
@@ -140,6 +140,7 @@ public:
     void clearCrashLog();
     void printCrashLog(Print &outDevice = Serial);
     void saveMessageLog();
+    void disableSerialConsole();
 };
 extern LOG *ratgdoLogger;
 
