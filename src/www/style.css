@@ -44,6 +44,12 @@ input[type="checkbox"] {
     margin: 0px;
 }
 
+input[type="text"],
+input[type="password"],
+input[type="number"] {
+    font-weight: normal;
+}
+
 input[type="checkbox"][disabled] {
     cursor: not-allowed;
 }
@@ -59,6 +65,13 @@ input[type="file"]::file-selector-button:active,
 input[type="button"]:active {
     background-color: rgba(184, 135, 11, 0.75);
     transform: scale(0.95);
+}
+
+input[type="button"]:disabled {
+    background-color: rgba(184, 135, 11, 0.75);
+    transform: scale(0.95);
+    opacity: 0.5;
+    cursor: not-allowed;
 }
 
 input.slider {
