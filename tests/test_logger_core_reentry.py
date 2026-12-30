@@ -133,9 +133,9 @@ int main() {
     assert(sseWrites==beforeSSE+1 && syslogWrites==beforeSyslog+1);
 
     ESP.largest = 16384;
-    const auto oldHead = ring.head;
+    const auto lowHeapHead = ring.head;
     emit("prefix () low heap\n");
-    assert(ring.head != oldHead && sseWrites == beforeSSE+1 && syslogWrites == beforeSyslog+1);
+    assert(ring.head != lowHeapHead && sseWrites == beforeSSE+1 && syslogWrites == beforeSyslog+1);
     ESP.largest = 65536;
 
     // Ordinary hook startup and initialized logger delivery remain intact.
