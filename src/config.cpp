@@ -101,7 +101,8 @@ static char subnetMaskBuf[IP4ADDR_STRLEN_MAX] PROGMEM = "0.0.0.0";
 static char gatewayIPBuf[IP4ADDR_STRLEN_MAX] PROGMEM = "0.0.0.0";
 static char nameserverIPBuf[IP4ADDR_STRLEN_MAX] PROGMEM = "0.0.0.0";
 static char syslogIPBuf[IP4ADDR_STRLEN_MAX] PROGMEM = "0.0.0.0";
-static char defaultTimezone[64] PROGMEM = "America/New_York;EST5EDT,M3.2.0,M11.1.0";
+static constexpr char defaultTimezone[] = "Etc/UTC;UTC0";
+static char timezoneBuf[64] = "";
 static char ntpServerBuf[64] PROGMEM = "pool.ntp.org";
 static char usernameBuf[32] PROGMEM = "admin";
 static char credentialsBuf[36] PROGMEM = "10d3c00fa1e09696601ef113b99f8a87"; // MD5 hash of "admin:ratgdo:password"
@@ -144,7 +145,7 @@ static configSetting settings_defaults[] PROGMEM = {
     // Will contain string of region/city and POSIX code separated by semicolon...
     // For example... "America/New_York;EST5EDT,M3.2.0,M11.1.0"
     // Current maximum string length is known to be 60 chars (+ null terminator), see JavaScript console log.
-    {cfg_timeZone, false, false, (configStr){sizeof(defaultTimezone), defaultTimezone}, helperTimeZone}, // call fn to set system time zone
+    {cfg_timeZone, false, false, (configStr){sizeof(timezoneBuf), timezoneBuf}, helperTimeZone}, // call fn to set system time zone
     {cfg_softAPmode, true, false, false, NULL},
     {cfg_syslogEn, false, false, false, helperSyslogEn}, // call fn to set globals
     {cfg_syslogIP, false, false, (configStr){sizeof(syslogIPBuf), syslogIPBuf}, NULL},
@@ -391,9 +392,9 @@ const char *userSettings::getTimeZone()
         return false;
     };
     const char *timeZone = std::get<configStr>(get(cfg_timeZone)).str;
-    if (has_illegal_char(timeZone))
+    if (!timeZone[0] || has_illegal_char(timeZone))
     {
-        ESP_LOGW(TAG, "Invalid timezone string [%s] contains control characters, returning %s", timeZone, defaultTimezone);
+        ESP_LOGW(TAG, "Invalid or empty timezone, returning %s", defaultTimezone);
         return defaultTimezone;
     }
     return timeZone;
