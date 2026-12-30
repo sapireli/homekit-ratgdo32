@@ -65,7 +65,7 @@ int main() {
 
     def test_actual_callback_pause_cleanup_and_md5_ownership(self):
         source = (ROOT / "src/web.cpp").read_text()
-        callback = function(source, "void handle_firmware_upload()\n{")
+        callback = function(source, "static int requestHex(") + function(source, "static bool readFirmwareSize(") + function(source, "void handle_firmware_upload()\n{")
         recovery = source[source.index("static bool otaServicesStopped"):
                           source.index("// Common HTTP responses")]
         loop_start = source.index("void web_loop()\n{")
@@ -260,13 +260,33 @@ int main() {
     start(); event(UPLOAD_FILE_END);
     assert(!otaRecoveryPending && commsRunning && vehicle_setup_done && !suspend_service_loop);
 
+    // Metadata errors leave services and flash setup untouched.
+    const unsigned priorBegins=Update.begins, priorShutdowns=shutdowns;
+    for (const char *bad : {"0", "-1", "12x", "4294967296", " 128", "1.5"}) {
+        server.arguments["size"]=bad;
+        start(); assert(_updaterError.length() && !otaUploadActive);
+        event(UPLOAD_FILE_WRITE); event(UPLOAD_FILE_END);
+        assert(Update.begins==priorBegins && shutdowns==priorShutdowns);
+    }
     server.arguments["size"]="128";
-
-    // An upload without md5 keeps the hash set earlier by updateUnderway.
-    server.arguments.erase("md5");
-    std::strcpy(firmwareMD5,"fedcba9876543210fedcba9876543210");
-    start(true); assert(Update.checksum=="fedcba9876543210fedcba9876543210");
-    event(UPLOAD_FILE_END);
+    for (const char *bad : {"abc", "0123456789abcdef0123456789abcdeg01"}) {
+        server.arguments["md5"]=bad;
+        start(); assert(_updaterError.length() && !otaUploadActive);
+        event(UPLOAD_FILE_END);
+        assert(Update.begins==priorBegins && shutdowns==priorShutdowns);
+    }
+    server.arguments["md5"]="";
+    for (uint32_t space : {0u, 0xfffu, 0x1000u, 0x1fffu}) {
+        ESP.freeSpace=space; start(); assert(_updaterError=="Not Enough Space");
+        event(UPLOAD_FILE_END);
+        assert(Update.begins==priorBegins && shutdowns==priorShutdowns);
+    }
+    ESP.freeSpace=0x200000;
+    // Legacy requests may omit both fields, without retaining an older hash.
+    server.arguments["size"]="";
+    std::strcpy(firmwareMD5,"0123456789abcdef0123456789abcdef");
+    start(); assert(!_updaterError.length() && firmwareSize==0 && firmwareMD5[0]==0);
+    assert(Update.checksum.empty()); event(UPLOAD_FILE_ABORTED);
 
 }
 '''
