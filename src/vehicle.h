@@ -16,7 +16,7 @@
 extern void setup_vehicle();
 extern void vehicle_loop();
 
-extern void doorOpening();
+extern void startVehicleDetection();
 extern void doorClosing();
 
 extern int16_t vehicleDistance;

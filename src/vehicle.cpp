@@ -396,8 +396,8 @@ void calculatePresence(int32_t distance)
     }
 }
 
-// if notified of door opening, set timeout during which we check for arriving/departing vehicle (looking forward)
-void doorOpening()
+// On opening or a beam interruption, watch for a vehicle change.
+void startVehicleDetection()
 {
     if (!vehicle_setup_done)
         return;

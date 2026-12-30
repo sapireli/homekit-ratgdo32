@@ -1325,6 +1325,14 @@ void notify_homekit_current_door_state_change(GarageDoorCurrentState state)
     if (state == 0xFF)
         return;
 #ifdef ESP32
+#ifdef RATGDO32_DISCO
+    // Occupancy events also feed the web UI before the first HomeKit pairing.
+    if (state == GarageDoorCurrentState::CURR_OPENING)
+        startVehicleDetection();
+    if (state == GarageDoorCurrentState::CURR_CLOSING)
+        doorClosing();
+#endif
+
     if (!isPaired)
         return;
 
@@ -1332,14 +1340,6 @@ void notify_homekit_current_door_state_change(GarageDoorCurrentState state)
     e.c = door->current;
     e.value.u = (uint8_t)garage_door.current_state;
     queueSendHelper(door->event_q, e, "current door");
-
-#ifdef RATGDO32_DISCO
-    // Notify the vehicle presence code that door state is changing
-    if (garage_door.current_state == GarageDoorCurrentState::CURR_OPENING)
-        doorOpening();
-    if (garage_door.current_state == GarageDoorCurrentState::CURR_CLOSING)
-        doorClosing();
-#endif
 #else
     if (!arduino_homekit_get_running_server())
         return;
@@ -1394,6 +1394,12 @@ void notify_homekit_current_lock(LockCurrentState state)
 
 void notify_homekit_obstruction(bool state)
 {
+#ifdef RATGDO32_DISCO
+    // A car can enter long after the door was left open. Start a fresh
+    // detection window only when the beam first becomes obstructed.
+    if (state && !garage_door.obstructed)
+        startVehicleDetection();
+#endif
     garage_door.obstructed = state;
 #ifdef ESP32
     if (!isPaired)
