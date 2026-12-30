@@ -822,7 +822,7 @@ void setup_web()
         ESP_LOGE(TAG, "Failed to add MDNS service for _http._tcp on port 80");
     }
 
-    protectSensitive = userConfig->getProtectSensitive();
+    protectSensitive = userConfig->getPasswordRequired() && userConfig->getProtectSensitive();
     if (MDNS.addService("ratgdo", "tcp", 80))
     {
         ESP_LOGI(TAG, "Added MDNS service for _ratgdo._tcp on port 80");
@@ -1058,7 +1058,7 @@ void build_status_json(char *json)
     JSON_ADD_STR(status_manufacturer, MANUF_NAME);
     JSON_ADD_STR(status_model, MODEL_NAME);
     JSON_ADD_STR(cfg_deviceName, userConfig->getDeviceName());
-    JSON_ADD_STR(status_userName, userConfig->getwwwUsername());
+    JSON_ADD_STR(status_userName, includeSensitive ? userConfig->getwwwUsername() : authRequired);
     JSON_ADD_BOOL(status_paired, homekit_is_paired());
     JSON_ADD_STR(status_firmwareVersion, std::string(AUTO_VERSION).c_str());
 #ifdef GRGDO1_V1
@@ -1101,7 +1101,7 @@ void build_status_json(char *json)
     JSON_ADD_INT(status_crashCount, abs(crashCount));
     JSON_ADD_BOOL(cfg_staticIP, userConfig->getStaticIP());
     JSON_ADD_BOOL(cfg_syslogEn, userConfig->getSyslogEn());
-    JSON_ADD_STR(cfg_syslogIP, userConfig->getSyslogIP());
+    JSON_ADD_STR(cfg_syslogIP, includeSensitive ? userConfig->getSyslogIP() : authRequired);
     JSON_ADD_INT(cfg_syslogPort, userConfig->getSyslogPort());
     JSON_ADD_INT(cfg_syslogFacility, userConfig->getSyslogFacility());
     JSON_ADD_INT(cfg_logLevel, userConfig->getLogLevel());
@@ -1719,6 +1719,7 @@ void handle_setgdo()
 
     if (resetStreams)
     {
+        protectSensitive = userConfig->getPasswordRequired() && userConfig->getProtectSensitive();
         // A change of credentials or policy invalidates previously granted access.
         {
             SSELock lock;
