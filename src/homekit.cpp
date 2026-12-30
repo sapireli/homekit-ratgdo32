@@ -984,7 +984,8 @@ boolean DEV_Info::update()
     // for 2 seconds, during which we will play tone.  Function will return after 1.5 seconds.
     led.flash(2000);
 #ifdef RATGDO32_DISCO
-    laser.flash(2000);
+    if (HAS_LASER)
+        laser.flash(2000);
     BEEP(1300);
     delay(500);
     BEEP(2000);

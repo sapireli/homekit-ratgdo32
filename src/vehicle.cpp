@@ -135,7 +135,7 @@ static void probe_vehicle()
     garage_door.has_distance_sensor = true;
     nvRam->write(nvram_has_distance, 1);
     vehicleThresholdDistance = userConfig->getVehicleThreshold() * 10; // convert centimeters to millimeters
-    enable_service_homekit_vehicle(userConfig->getVehicleHomeKit());
+    // setup_homekit() creates the accessory after homeSpan.begin().
     vehicle_setup_done = true;
 }
 
@@ -283,7 +283,7 @@ void setArriveDepart(bool vehiclePresent)
             vehicleDeparting = false;
             vehicle_motion_timer = lastVehicleChangeAt;
             strlcpy(vehicleStatus, "Arriving", sizeof(vehicleStatus));
-            if (userConfig->getAssistDuration() > 0)
+            if (HAS_LASER && userConfig->getAssistDuration() > 0)
                 laser.flash(userConfig->getAssistDuration() * 1000);
             vehicleStatusChange = true;
             ESP_LOGI(TAG, "Vehicle %s at %s", vehicleStatus, timeString());
