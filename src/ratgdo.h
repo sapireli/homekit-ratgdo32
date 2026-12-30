@@ -133,10 +133,17 @@ const gpio_num_t STATUS_DOOR_PIN = (gpio_num_t)STATUS_DOOR_GPIO;
 #endif
 const gpio_num_t STATUS_OBST_PIN = (gpio_num_t)STATUS_OBST_GPIO;
 
-// !!! this is conflicting with above status pins
 #ifdef USE_GDOLIB
-const gpio_num_t DISCRETE_OPEN_PIN = GPIO_NUM_26;  // alternative (or in addition) to toggle, can use discrete open control
-const gpio_num_t DISCRETE_CLOSE_PIN = GPIO_NUM_25; // alternative (or in addition) to toggle, can use discrete close control
+// GDOLIB v1.2.12 uses zero to disable discrete outputs. GPIO_NUM_NC is
+// nonzero and would be used as a shift count in the library's GPIO mask.
+#if defined(GRGDO1_V2) || defined(GRGDO1_V3)
+// GPIO26/25 belong to the sensor bus on Rev2 and SPI flash on Rev3.
+constexpr gpio_num_t DISCRETE_OPEN_PIN = GPIO_NUM_0;
+constexpr gpio_num_t DISCRETE_CLOSE_PIN = GPIO_NUM_0;
+#else
+constexpr gpio_num_t DISCRETE_OPEN_PIN = GPIO_NUM_26;
+constexpr gpio_num_t DISCRETE_CLOSE_PIN = GPIO_NUM_25;
+#endif
 #endif
 
 #ifdef RATGDO32_DISCO
