@@ -21,6 +21,7 @@
 #include "ratgdo.h"
 #include "led.h"
 #include "vehicle.h"
+#include "provision.h"
 #include "homekit.h"
 #include "config.h"
 
@@ -58,28 +59,17 @@ static void probe_vehicle()
 {
     uint8_t status = 0;
 
-    if (vehicle_setup_done || vehicle_setup_error)
-        return;
-
     ESP_LOGI(TAG, "=== Setup VL53L1X time-of-flight sensor ===");
 
 #ifdef GRGDO1_V1
-    // GRGDO1 v1: Serial pins conflict with I2C pins, redirect to Serial1
-    Serial1.begin(115200);
-    Serial.end();
-    Serial = Serial1;
+    // GPIO1/3 belong to UART0 while the serial console is active.
+    release_serial_console_for_i2c();
 #endif
 
     if (!Wire.begin(SENSOR_SDA_PIN, SENSOR_SCL_PIN))
     {
         ESP_LOGE(TAG, "VL53L1X I2C pin setup failed");
         vehicle_setup_error = true;
-#ifdef GRGDO1_V1
-        // Restore Serial to UART0 for Improv
-        Serial1.end();
-        Serial0.begin(115200);
-        Serial = Serial0;
-#endif
         return;
     }
 
@@ -88,14 +78,7 @@ static void probe_vehicle()
     if (Wire.endTransmission() != 0)
     {
         ESP_LOGE(TAG, "VL53L1X ToF not detected at address 0x29");
-        Wire.end();
         vehicle_setup_error = true;
-#ifdef GRGDO1_V1
-        // Restore Serial to UART0 for Improv
-        Serial1.end();
-        Serial0.begin(115200);
-        Serial = Serial0;
-#endif
         return;
     }
     ESP_LOGI(TAG, "VL53L1X ToF detected at address 0x29");
@@ -116,14 +99,7 @@ static void probe_vehicle()
     if (status != 0)
     {
         ESP_LOGE(TAG, "VL53L1X failed to initialize error: %d", status);
-        Wire.end();
         vehicle_setup_error = true;
-#ifdef GRGDO1_V1
-        // Restore Serial to UART0 for Improv
-        Serial1.end();
-        Serial0.begin(115200);
-        Serial = Serial0;
-#endif
         return;
     }
 
@@ -165,7 +141,18 @@ static void probe_vehicle()
 
 void setup_vehicle()
 {
+    if (vehicle_setup_done || vehicle_setup_error)
+        return;
+
     probe_vehicle();
+    if (!vehicle_setup_done)
+    {
+        // Release the bus on every failure, including failures after InitSensor.
+        Wire.end();
+#ifdef GRGDO1_V1
+        restore_serial_console_after_i2c();
+#endif
+    }
 
     // The sensor presence is remembered in NVRAM, so forget it if the sensor
     // was removed or failed to initialize, otherwise the UI and HomeKit keep it.
