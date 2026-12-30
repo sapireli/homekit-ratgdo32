@@ -2590,6 +2590,15 @@ void door_command(DoorAction action)
 void door_command_close()
 {
 #ifdef USE_GDOLIB
+    // A delayed close may fire after someone moved the door. Never toggle it back open.
+    if (doorControlType == 2 && userConfig->getUseToggle())
+    {
+        if (comms_setup_done && comms_status_done && garage_door.active &&
+            (garage_door.current_state == GarageDoorCurrentState::CURR_OPEN ||
+             garage_door.current_state == GarageDoorCurrentState::CURR_STOPPED))
+            gdo_door_toggle();
+        return;
+    }
     gdo_door_close();
 #else
     if (garage_door.pinModeObstructionSensor && !userConfig->getUseToggle())
