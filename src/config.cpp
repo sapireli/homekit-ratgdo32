@@ -638,7 +638,7 @@ void userSettings::toLog()
     {
         if (std::holds_alternative<configStr>(p->value))
         {
-            if (strcmp_P(p->key, cfg_wwwCredentials) == 0)
+            if (strcmp_P(p->key, cfg_wwwCredentials) == 0 || getProtectSensitive())
                 ESP_LOGI(TAG, "%23s: <redacted>", p->key); // do not log credentials
             else
                 ESP_LOGI(TAG, "%23s: %s", p->key, std::get<configStr>(p->value).str);
