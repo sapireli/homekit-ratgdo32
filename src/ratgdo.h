@@ -242,6 +242,9 @@ extern bool suspend_service_loop;
 extern bool wifi_got_ip;
 extern "C" uint32_t free_heap;
 extern "C" uint32_t min_heap;
+#ifndef ESP8266
+extern "C" uint32_t max_alloc_heap;
+#endif
 extern "C" uint32_t free_heap_at_boot;
 extern "C" uint32_t free_iram_at_boot;
 
@@ -291,3 +294,5 @@ extern GarageDoor last_reported_garage_door;
 #define LOOP_JSON_BUFFER_SIZE 512
 extern char *status_json;
 extern char *loop_json;
+
+constexpr uint32_t DOOR_CONTROL_SEC_PLUS_V2 = 2;
